@@ -1,0 +1,2375 @@
+--[[
+	Fruit Hunter + Telegram + Auto Raid + Server Hop (Standalone + Status UI)
+	Rut gon va viet lai sach se dua tren sv.lua (khong dung UI lib ngoai, khong link la).
+
+	HUONG DAN:
+	1. Dien Bot Token va Chat ID Telegram o muc CONFIG ben duoi (khong share file nay khi da dien token!).
+	2. Chep file vao thu muc "workspace" (ten: fruit_raid_hop.lua) HOAC "autoexec" cua executor.
+	3. Chay o Sea 2 hoac Sea 3 neu muon tu di Raid khi trung trai <= 2M.
+]]
+
+-- ============================================================================
+-- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
+-- ============================================================================
+local CONFIG = {
+	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
+	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
+
+	Team                = "Marines",             -- "Marines" (Hai Quan) hoac "Pirates"
+	TweenSpeed          = 190,                   -- Toc do bay mac dinh tu sv.lua (kep trong 150..200)
+	UseSea3Portals      = true,                  -- Sea 3: check cong da mo chua va di qua cong cho nhanh
+	KeepFruitAbovePrice = 2000000,               -- Trai trung > 2,000,000 Beli (hoac chua ro gia) -> giu lai & dung hop
+	RaidChip            = "Flame",               -- "Flame", "Ice", "Quake", "Light", "Dark", "Spider", "Rumble", "Magma", "Buddha", "Sand", "Phoenix", "Dough", hoac "Auto"
+	WeaponType          = "Melee",               -- "Melee", "Sword", "Blox Fruit", "Gun"
+	FarmHeight          = 25,                    -- Do cao bay tren dau quai khi danh Raid
+
+	PreferLowPlayers    = false,                 -- false = hop ngau nhien (uu tien MinPlayers..MaxPlayers), true = uu tien it nguoi
+	MinPlayers          = 2,                     -- Bo qua server qua vang (1/12) khi con server khac
+	MaxPlayers          = 10,                    -- Bo qua server gan day (11/12) khi con server khac
+	NotifyOnNoFruit     = false,                 -- true = server khong co trai van nhan Telegram
+	FruitScanWait       = 2.5,                   -- Cho giay sau khi load map de trai stream vao
+	HopRetryDelay       = 3.0,                   -- Cho giua cac lan thu lay danh sach server
+	VisitedExpireSec    = 1800,                  -- Quen server da vao sau 30 phut (1800 giay)
+
+	ShowUI                    = true,                  -- Hien bang trang thai tren man hinh
+	UseUnsafeSimulationRadius = false,                 -- false de tranh vang game/kick do sethiddenproperty
+	DataFolder                = "FruitRaidHop",
+	ScriptFileName            = "fruit_raid_hop.lua",  -- Ten file luu trong thu muc workspace cua executor
+	RemoteUrl                 = "https://raw.githubusercontent.com/ctquang/fruit-raid-hop/main/fruit_raid_hop.lua",
+}
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env.FRUIT_CFG) == "table" then
+	for k, v in pairs(env.FRUIT_CFG) do
+		if CONFIG[k] ~= nil and type(v) == type(CONFIG[k]) then
+			CONFIG[k] = v
+		end
+	end
+end
+
+-- ============================================================================
+-- 2. KIEM TRA PLACE & CHONG CHAY TRUNG
+-- ============================================================================
+local SUPPORTED_PLACES = {
+	[2753915549]      = 1, -- Sea 1
+	[85211729168715]  = 1,
+	[4442272183]      = 2, -- Sea 2
+	[79091703265657]  = 2,
+	[7449423635]      = 3, -- Sea 3
+	[100117331123089] = 3,
+}
+
+local CURRENT_SEA = SUPPORTED_PLACES[game.PlaceId]
+if not CURRENT_SEA then
+	warn("[FruitRaidHop] Script chi ho tro Sea 1, Sea 2, Sea 3 Blox Fruits.")
+	return
+end
+
+local runToken = (game.JobId ~= "" and game.JobId) or ("LOCAL_" .. tostring(game.PlaceId))
+if env.FruitRaidHopRunning == runToken then
+	warn("[FruitRaidHop] Script dang chay o server nay roi.")
+	return
+end
+env.FruitRaidHopRunning = runToken
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService      = game:GetService("TweenService")
+local RunService        = game:GetService("RunService")
+local HttpService       = game:GetService("HttpService")
+local VirtualUser       = game:GetService("VirtualUser")
+local CoreGui           = game:GetService("CoreGui")
+local GuiService        = game:GetService("GuiService")
+local TeleportService   = game:GetService("TeleportService")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait(0.2)
+	LocalPlayer = Players.LocalPlayer
+end
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local CommF_  = Remotes:WaitForChild("CommF_")
+
+local World1 = CURRENT_SEA == 1
+local World2 = CURRENT_SEA == 2
+local World3 = CURRENT_SEA == 3
+
+-- Trang thai dieu khien chung (UI + vong lap)
+local stopRequested = false
+local activeConns   = {}
+local stats = {
+	stored = 0,
+	dup    = 0,
+	raided = 0,
+	tgText = "Chưa gửi",
+}
+
+local function TrackConn(conn)
+	if conn then
+		table.insert(activeConns, conn)
+	end
+	return conn
+end
+
+local function CleanupConnections()
+	for _, c in ipairs(activeConns) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	table.clear(activeConns)
+end
+
+-- ============================================================================
+-- 3. UI HIEN THI TRANG THAI (GON, KEO THA DUOC, KHONG DUNG LIB NGOAI)
+-- ============================================================================
+local UI = {
+	Gui       = nil,
+	StepLbl   = nil,
+	DetailLbl = nil,
+	MetaLbl   = nil,
+	StatsLbl  = nil,
+	LogLbl    = nil,
+	Dot       = nil,
+	StopBtn   = nil,
+	Body      = nil,
+	Frame     = nil,
+	Logs      = {},
+}
+
+local STATE_COLORS = {
+	ok   = Color3.fromRGB(70, 210, 120),
+	warn = Color3.fromRGB(245, 190, 65),
+	err  = Color3.fromRGB(235, 85, 85),
+	info = Color3.fromRGB(95, 175, 255),
+}
+
+local function NowTag()
+	return os.date("%H:%M:%S")
+end
+
+local function GetSafeTweenSpeed()
+	local speed = tonumber(CONFIG.TweenSpeed) or 190
+	return math.clamp(speed, 150, 200)
+end
+
+local function ResolveGuiParent()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			return hui
+		end
+	end
+	local okCore = pcall(function()
+		return CoreGui:GetChildren()
+	end)
+	if okCore then
+		return CoreGui
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function UpdateUIStats(bagCount)
+	if not UI.Gui then
+		return
+	end
+	local jobShort = (game.JobId ~= "" and game.JobId:sub(1, 8)) or "unknown"
+	local pCount = #Players:GetPlayers()
+	local pMax = Players.MaxPlayers or 12
+	UI.MetaLbl.Text = string.format("Server: %s (%d/%d) | Bay: %d | Túi: %d trái", jobShort, pCount, pMax, GetSafeTweenSpeed(), bagCount or 0)
+	UI.StatsLbl.Text = string.format("Đã cất: %d | Trùng: %d | Raid: %d | TG: %s", stats.stored, stats.dup, stats.raided, stats.tgText)
+end
+
+local LOG_FILE = CONFIG.DataFolder .. "/last_log.txt"
+local logFileReady = false
+
+local function WriteCrashLog(line)
+	if not writefile then
+		return
+	end
+	pcall(function()
+		if isfolder and makefolder and not isfolder(CONFIG.DataFolder) then
+			makefolder(CONFIG.DataFolder)
+		end
+		if not logFileReady then
+			logFileReady = true
+			writefile(LOG_FILE, line .. "\n")
+		elseif appendfile then
+			appendfile(LOG_FILE, line .. "\n")
+		else
+			writefile(LOG_FILE, table.concat(UI.Logs, "\n") .. "\n")
+		end
+	end)
+end
+
+local function AddLog(text)
+	local line = string.format("[%s] %s", NowTag(), tostring(text))
+	print("[FruitRaidHop] " .. line)
+	table.insert(UI.Logs, line)
+	while #UI.Logs > 4 do
+		table.remove(UI.Logs, 1)
+	end
+	if UI.LogLbl then
+		UI.LogLbl.Text = table.concat(UI.Logs, "\n")
+	end
+	WriteCrashLog(line)
+end
+
+local function SetStatus(stepText, detailText, level)
+	if UI.StepLbl then
+		UI.StepLbl.Text = tostring(stepText or "")
+	end
+	if UI.DetailLbl then
+		UI.DetailLbl.Text = tostring(detailText or "")
+	end
+	if UI.Dot then
+		UI.Dot.BackgroundColor3 = STATE_COLORS[level or "info"] or STATE_COLORS.info
+	end
+end
+
+local function RequestStop(reason)
+	if stopRequested then
+		return
+	end
+	stopRequested = true
+	SetStatus("ĐÃ DỪNG", reason or "Người dùng bấm dừng", "err")
+	AddLog(reason or "Đã dừng theo yêu cầu")
+	if UI.StopBtn then
+		UI.StopBtn.Text = "Đã dừng"
+		UI.StopBtn.BackgroundColor3 = Color3.fromRGB(90, 90, 100)
+	end
+end
+
+local function MakeCorner(parent, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 6)
+	c.Parent = parent
+end
+
+local function MakeLabel(parent, pos, size, textSize, color, font, alignY)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Position = pos
+	l.Size = size
+	l.Font = font or Enum.Font.Gotham
+	l.TextSize = textSize or 12
+	l.TextColor3 = color or Color3.fromRGB(235, 238, 245)
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.TextYAlignment = alignY or Enum.TextYAlignment.Center
+	l.TextWrapped = true
+	l.Text = ""
+	l.Parent = parent
+	return l
+end
+
+local function CreateStatusUI()
+	if not CONFIG.ShowUI then
+		return
+	end
+	local ok, err = pcall(function()
+		local parent = ResolveGuiParent()
+		local old = parent:FindFirstChild("FruitRaidHopUI")
+		if old then
+			old:Destroy()
+		end
+
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "FruitRaidHopUI"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		gui.Parent = parent
+
+		local frame = Instance.new("Frame")
+		frame.Name = "Main"
+		frame.Size = UDim2.new(0, 320, 0, 236)
+		frame.Position = UDim2.new(0, 16, 0, 84)
+		frame.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
+		frame.BackgroundTransparency = 0.08
+		frame.BorderSizePixel = 0
+		frame.Active = true
+		frame.Draggable = true -- Keo tha bang chuot/cham tren hau het executor
+		frame.Parent = gui
+		MakeCorner(frame, 10)
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(60, 72, 95)
+		stroke.Thickness = 1
+		stroke.Parent = frame
+
+		local header = Instance.new("Frame")
+		header.Size = UDim2.new(1, 0, 0, 34)
+		header.BackgroundColor3 = Color3.fromRGB(29, 34, 46)
+		header.BorderSizePixel = 0
+		header.Parent = frame
+		MakeCorner(header, 10)
+
+		local dot = Instance.new("Frame")
+		dot.Size = UDim2.new(0, 10, 0, 10)
+		dot.Position = UDim2.new(0, 12, 0.5, -5)
+		dot.BackgroundColor3 = STATE_COLORS.info
+		dot.BorderSizePixel = 0
+		dot.Parent = header
+		MakeCorner(dot, 5)
+
+		local title = MakeLabel(header, UDim2.new(0, 28, 0, 0), UDim2.new(1, -138, 1, 0), 13, Color3.fromRGB(255, 255, 255), Enum.Font.GothamBold)
+		title.Text = string.format("Fruit Raid Hop • Sea %d", CURRENT_SEA)
+
+		local minBtn = Instance.new("TextButton")
+		minBtn.Size = UDim2.new(0, 26, 0, 22)
+		minBtn.Position = UDim2.new(1, -94, 0.5, -11)
+		minBtn.BackgroundColor3 = Color3.fromRGB(48, 56, 74)
+		minBtn.TextColor3 = Color3.fromRGB(235, 238, 245)
+		minBtn.Font = Enum.Font.GothamBold
+		minBtn.TextSize = 14
+		minBtn.Text = "–"
+		minBtn.BorderSizePixel = 0
+		minBtn.Parent = header
+		MakeCorner(minBtn, 5)
+
+		local stopBtn = Instance.new("TextButton")
+		stopBtn.Size = UDim2.new(0, 56, 0, 22)
+		stopBtn.Position = UDim2.new(1, -64, 0.5, -11)
+		stopBtn.BackgroundColor3 = Color3.fromRGB(190, 60, 65)
+		stopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		stopBtn.Font = Enum.Font.GothamBold
+		stopBtn.TextSize = 11
+		stopBtn.Text = "Dừng"
+		stopBtn.BorderSizePixel = 0
+		stopBtn.Parent = header
+		MakeCorner(stopBtn, 5)
+
+		local body = Instance.new("Frame")
+		body.Position = UDim2.new(0, 10, 0, 40)
+		body.Size = UDim2.new(1, -20, 1, -48)
+		body.BackgroundTransparency = 1
+		body.Parent = frame
+
+		local stepLbl   = MakeLabel(body, UDim2.new(0, 0, 0, 0),  UDim2.new(1, 0, 0, 20), 13, Color3.fromRGB(130, 205, 255), Enum.Font.GothamBold)
+		local detailLbl = MakeLabel(body, UDim2.new(0, 0, 0, 22), UDim2.new(1, 0, 0, 34), 12, Color3.fromRGB(235, 238, 245), Enum.Font.Gotham, Enum.TextYAlignment.Top)
+		local metaLbl   = MakeLabel(body, UDim2.new(0, 0, 0, 60), UDim2.new(1, 0, 0, 18), 11, Color3.fromRGB(180, 190, 210), Enum.Font.GothamMedium)
+		local statsLbl  = MakeLabel(body, UDim2.new(0, 0, 0, 79), UDim2.new(1, 0, 0, 18), 11, Color3.fromRGB(180, 220, 190), Enum.Font.GothamMedium)
+
+		local logBox = Instance.new("Frame")
+		logBox.Position = UDim2.new(0, 0, 0, 103)
+		logBox.Size = UDim2.new(1, 0, 1, -103)
+		logBox.BackgroundColor3 = Color3.fromRGB(13, 15, 20)
+		logBox.BorderSizePixel = 0
+		logBox.Parent = body
+		MakeCorner(logBox, 6)
+
+		local logLbl = MakeLabel(logBox, UDim2.new(0, 7, 0, 5), UDim2.new(1, -14, 1, -10), 10, Color3.fromRGB(195, 203, 218), Enum.Font.Code, Enum.TextYAlignment.Top)
+
+		local collapsed = false
+		minBtn.MouseButton1Click:Connect(function()
+			collapsed = not collapsed
+			body.Visible = not collapsed
+			frame.Size = collapsed and UDim2.new(0, 320, 0, 34) or UDim2.new(0, 320, 0, 236)
+			minBtn.Text = collapsed and "+" or "–"
+		end)
+
+		stopBtn.MouseButton1Click:Connect(function()
+			RequestStop("Đã bấm nút Dừng trên UI")
+		end)
+
+		UI.Gui       = gui
+		UI.Frame     = frame
+		UI.Body      = body
+		UI.Dot       = dot
+		UI.StepLbl   = stepLbl
+		UI.DetailLbl = detailLbl
+		UI.MetaLbl   = metaLbl
+		UI.StatsLbl  = statsLbl
+		UI.LogLbl    = logLbl
+		UI.StopBtn   = stopBtn
+	end)
+	if not ok then
+		warn("[FruitRaidHop] Khong tao duoc UI:", err)
+	end
+end
+
+CreateStatusUI()
+SetStatus("Khởi động", "Đang chuẩn bị vào server...", "info")
+AddLog("Bắt đầu chạy bản standalone + Status UI")
+
+-- ============================================================================
+-- 4. HTTP REQUEST + TELEGRAM + LUU LICH SU SERVER
+-- ============================================================================
+local httpRequest = request
+	or http_request
+	or (syn and syn.request)
+	or (fluxus and fluxus.request)
+	or (http and http.request)
+
+local function FormatBeli(amount)
+	if type(amount) ~= "number" then
+		return "Chưa rõ"
+	end
+	local str = tostring(math.floor(amount))
+	local formatted = str:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+	return formatted .. " Beli"
+end
+
+local function SendTelegram(message)
+	local token  = tostring(CONFIG.TelegramBotToken or "")
+	local chatId = tostring(CONFIG.TelegramChatID or "")
+
+	if token == "" or token:find("DIEN_") or chatId == "" or chatId:find("DIEN_") then
+		stats.tgText = "Chưa điền Token"
+		warn("[Telegram] Chua dien BotToken/ChatID. Noi dung:", message)
+		return false, "MISSING_TOKEN"
+	end
+	if not httpRequest then
+		stats.tgText = "Không hỗ trợ HTTP"
+		warn("[Telegram] Executor khong ho tro ham request(). Noi dung:", message)
+		return false, "NO_REQUEST"
+	end
+
+	-- Khong bao gio log token ra UI hoac console
+	local url = ("https://api.telegram.org/bot%s/sendMessage"):format(token)
+	local ok, res = pcall(function()
+		return httpRequest({
+			Url = url,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = HttpService:JSONEncode({
+				chat_id = chatId,
+				text = tostring(message),
+			}),
+		})
+	end)
+
+	if not ok then
+		stats.tgText = "Lỗi gửi"
+		warn("[Telegram] Loi ket noi khi gui Telegram")
+		return false, "REQUEST_ERROR"
+	end
+	if type(res) == "table" and res.StatusCode and res.StatusCode ~= 200 then
+		stats.tgText = "HTTP " .. tostring(res.StatusCode)
+		warn("[Telegram] HTTP", res.StatusCode)
+		return false, stats.tgText
+	end
+	stats.tgText = "OK " .. NowTag()
+	return true, "OK"
+end
+
+local VISITED_FILE = CONFIG.DataFolder .. "/visited_servers.json"
+
+local function EnsureDataFolder()
+	if isfolder and makefolder and not isfolder(CONFIG.DataFolder) then
+		pcall(makefolder, CONFIG.DataFolder)
+	end
+end
+
+local function LoadVisitedServers()
+	local map = {}
+	if not (isfile and readfile and isfile(VISITED_FILE)) then
+		return map
+	end
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(readfile(VISITED_FILE))
+	end)
+	if ok and type(decoded) == "table" then
+		local now = os.time()
+		for jobId, ts in pairs(decoded) do
+			if type(jobId) == "string" and type(ts) == "number" and (now - ts) < CONFIG.VisitedExpireSec then
+				map[jobId] = ts
+			end
+		end
+	end
+	return map
+end
+
+local function MarkServerVisited(jobId)
+	if not jobId or jobId == "" then
+		return
+	end
+	local map = LoadVisitedServers()
+	map[jobId] = os.time()
+	if writefile then
+		EnsureDataFolder()
+		pcall(writefile, VISITED_FILE, HttpService:JSONEncode(map))
+	end
+end
+
+-- ============================================================================
+-- 5. CHON PHE HAI QUAN & CHONG KICK AFK
+-- ============================================================================
+local function JoinTeam(teamName)
+	SetStatus("1/6 Chọn phe", "Đang vào phe " .. tostring(teamName) .. "...", "info")
+	AddLog("Đang chọn phe " .. tostring(teamName))
+
+	local deadline = tick() + 45
+	while not LocalPlayer.Character and tick() < deadline and not stopRequested do
+		pcall(function()
+			CommF_:InvokeServer("SetTeam", teamName or "Marines")
+		end)
+		task.wait(1)
+	end
+
+	-- Co timeout de khong treo vinh vien neu Data/Map loi tai
+	while tick() < deadline and not stopRequested do
+		local char = LocalPlayer.Character
+		if char
+			and char:FindFirstChild("HumanoidRootPart")
+			and char:FindFirstChildOfClass("Humanoid")
+			and LocalPlayer:FindFirstChild("Data")
+			and workspace:FindFirstChild("Map")
+		then
+			AddLog("Đã vào nhân vật & tải xong Map")
+			return true
+		end
+		task.wait(0.25)
+	end
+	return false, "TIMEOUT_JOIN_TEAM"
+end
+
+TrackConn(LocalPlayer.Idled:Connect(function()
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
+		task.wait(1)
+		VirtualUser:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
+	end)
+end))
+
+-- ============================================================================
+-- 6. DONG CO BAY (TWEEN + NOCLIP + BODYCLIP TACH RIENG HOVER CHO RAID)
+-- ============================================================================
+local TpGhost = workspace:FindFirstChild("_FruitRaidTpGhost")
+if not TpGhost then
+	TpGhost = Instance.new("Part")
+	TpGhost.Name = "_FruitRaidTpGhost"
+	TpGhost.Size = Vector3.new(1, 1, 1)
+	TpGhost.Anchored = true
+	TpGhost.CanCollide = false
+	TpGhost.CanTouch = false
+	TpGhost.Transparency = 1
+	TpGhost.Parent = workspace
+end
+
+local currentTween = nil
+local isTweening   = false
+local isHovering   = false -- Giu BodyClip/NoClip khi lo lung danh Raid, khong bi rot giua tick
+local inRaidActive = false -- Khong dung cong Sea 3 khi dang o trong dao Raid
+local noclipParts  = {}
+local charConns    = {}
+
+local function BindCharacterNoClip(char)
+	for _, c in ipairs(charConns) do
+		c:Disconnect()
+	end
+	table.clear(charConns)
+	table.clear(noclipParts)
+
+	local function track(inst)
+		if inst:IsA("BasePart") then
+			noclipParts[inst] = inst.CanCollide
+		end
+	end
+	table.insert(charConns, char.DescendantAdded:Connect(track))
+	table.insert(charConns, char.DescendantRemoving:Connect(function(inst)
+		noclipParts[inst] = nil
+	end))
+	for _, d in ipairs(char:GetDescendants()) do
+		track(d)
+	end
+end
+
+TrackConn(LocalPlayer.CharacterAdded:Connect(BindCharacterNoClip))
+if LocalPlayer.Character then
+	BindCharacterNoClip(LocalPlayer.Character)
+end
+
+TrackConn(RunService.Stepped:Connect(function()
+	if not (isTweening or isHovering) then
+		return
+	end
+	for part in pairs(noclipParts) do
+		if part.Parent and part.CanCollide then
+			part.CanCollide = false
+		end
+	end
+end))
+
+TrackConn(RunService.Heartbeat:Connect(function()
+	local char = LocalPlayer.Character
+	local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+	local hum  = char and char:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum and hum.Health > 0) then
+		return
+	end
+
+	if isTweening or isHovering then
+		local bc = hrp:FindFirstChild("FruitRaidBodyClip")
+		if not bc then
+			bc = Instance.new("BodyVelocity")
+			bc.Name = "FruitRaidBodyClip"
+			bc.Velocity = Vector3.zero
+			bc.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+			bc.Parent = hrp
+		end
+		if isTweening then
+			hrp.CFrame = CFrame.new(TpGhost.Position) * hrp.CFrame.Rotation
+			hrp.AssemblyLinearVelocity = Vector3.zero
+		end
+	else
+		local bc = hrp:FindFirstChild("FruitRaidBodyClip")
+		if bc then
+			bc:Destroy()
+		end
+	end
+end))
+
+local function StopTween(keepHover)
+	isTweening = false
+	if not keepHover then
+		isHovering = false
+	end
+	if currentTween then
+		pcall(function()
+			currentTween:Cancel()
+		end)
+		currentTween = nil
+	end
+	if not keepHover then
+		for part, orig in pairs(noclipParts) do
+			if part.Parent then
+				part.CanCollide = orig
+			end
+		end
+	end
+end
+
+local function IsCharacterAlive()
+	local char = LocalPlayer.Character
+	local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+	local hum  = char and char:FindFirstChildOfClass("Humanoid")
+	return (char ~= nil and hrp ~= nil and hum ~= nil and hum.Health > 0), char, hrp, hum
+end
+
+local function HandleSubmergedTransition(targetPos, hrp)
+	if not World3 then
+		return false
+	end
+	if targetPos.Y < -1000 and hrp.Position.Y > -1000 then
+		local subEnt = CFrame.new(-16270, 25, 1379)
+		if (hrp.Position - subEnt.Position).Magnitude <= 55 then
+			pcall(function()
+				ReplicatedStorage.Modules.Net["RF/SubmarineWorkerSpeak"]:InvokeServer("TravelToSubmergedIsland")
+			end)
+			task.wait(1.5)
+			return true
+		end
+	elseif targetPos.Y > -1000 and hrp.Position.Y < -1000 then
+		local subExit = CFrame.new(11427, -2155, 9730)
+		if (hrp.Position - subExit.Position).Magnitude <= 55 then
+			pcall(function()
+				ReplicatedStorage.Modules.Net["RF/SubmarineTransportation"]:InvokeServer("InitiateTeleport", "Tiki Outpost")
+			end)
+			task.wait(1.5)
+			return true
+		end
+	end
+	return false
+end
+
+-- Cong dich chuyen Sea 3 copy chinh xac tu sv.lua L4291-L4334
+local SEA3_MAIN_PORTALS = {
+	{
+		name   = "CastleToHydra",
+		gate   = CFrame.new(-5027.03, 317.79, -3206.7),
+		remote = Vector3.new(5650.9501953125, 1020.5700073242188, -350.3800048828125),
+		group  = "main",
+	},
+	{
+		name   = "HydraToCastle",
+		gate   = CFrame.new(5650.95, 1020.57, -350.38),
+		remote = Vector3.new(-5027.02978515625, 317.7900085449219, -3206.699951171875),
+		group  = "main",
+	},
+	{
+		name   = "CastleToMansion",
+		gate   = CFrame.new(-5059.82, 326.79, -3192.29),
+		remote = Vector3.new(-6381363 / 512, 386.6199951171875, -3873833 / 512),
+		group  = "main",
+	},
+	{
+		name   = "MansionToCastle",
+		gate   = CFrame.new(-12463.6, 386.62, -7566.08),
+		remote = Vector3.new(-5059.81982421875, 326.7900085449219, -3192.2900390625),
+		group  = "main",
+	},
+}
+
+local SEA3_TIKI_PORTALS = {
+	{
+		name   = "CastleToTiki",
+		gate   = CFrame.new(-5095.44, 316.79, -3175.76),
+		remote = Vector3.new(-8601779 / 512, 60.2599983215332, 290.2200012207031),
+		group  = "tiki",
+	},
+	{
+		name   = "TikiToCastle",
+		gate   = CFrame.new(-16800.35, 60.26, 290.22),
+		remote = Vector3.new(-5095.43994140625, 316.7900085449219, -3175.760009765625),
+		group  = "tiki",
+	},
+}
+
+local sea3PortalState = {
+	checked   = false,
+	mainOpen  = false,
+	tikiOpen  = false,
+	unverified = false,
+	failCount = 0,
+	cooldown  = 0,
+}
+
+local function TableHasTitle(tbl, wantedLower)
+	if type(tbl) ~= "table" then
+		return false
+	end
+	for k, v in pairs(tbl) do
+		if type(k) == "string" and k:lower() == wantedLower then
+			if v == true or (type(v) == "table" and v.Unlocked ~= false) then
+				return true
+			end
+		end
+		if type(v) == "string" and v:lower() == wantedLower then
+			return true
+		end
+		if type(v) == "table" then
+			local nameVal = v.Name or v.Title or v.Id
+			if type(nameVal) == "string" and nameVal:lower() == wantedLower then
+				if v.Unlocked ~= false and v.Owned ~= false then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function CheckSea3PortalUnlock()
+	if not (World3 and CONFIG.UseSea3Portals) then
+		return sea3PortalState
+	end
+	if sea3PortalState.checked then
+		return sea3PortalState
+	end
+	sea3PortalState.checked = true
+
+	-- Check qua CommF_ "getTitles" (khong dung require ItemConfig de tranh crash executor)
+	local ok, titles = pcall(function()
+		return CommF_:InvokeServer("getTitles")
+	end)
+	if ok and type(titles) == "table" then
+		sea3PortalState.mainOpen = TableHasTitle(titles, "shadow sovereign")
+		sea3PortalState.tikiOpen = TableHasTitle(titles, "liberator of the sky")
+		sea3PortalState.unverified = false
+		AddLog(string.format(
+			"Cổng Sea 3: chính=%s | Tiki=%s",
+			sea3PortalState.mainOpen and "MỞ" or "CHƯA MỞ",
+			sea3PortalState.tikiOpen and "MỞ" or "CHƯA MỞ"
+		))
+	else
+		-- Khong doc duoc danh sach Title -> thu cong chinh 1 lan roi tu khoa neu khong phan hoi
+		sea3PortalState.mainOpen = true
+		sea3PortalState.tikiOpen = false
+		sea3PortalState.unverified = true
+		AddLog("Chưa đọc được getTitles, sẽ thử cổng Sea 3 khi bay xa")
+	end
+	return sea3PortalState
+end
+
+local function GetActiveSea3Portals()
+	local st = CheckSea3PortalUnlock()
+	local list = {}
+	if st.mainOpen then
+		for _, p in ipairs(SEA3_MAIN_PORTALS) do
+			table.insert(list, p)
+		end
+	end
+	if st.tikiOpen then
+		for _, p in ipairs(SEA3_TIKI_PORTALS) do
+			table.insert(list, p)
+		end
+	end
+	return list
+end
+
+local function PickBestSea3PortalStep(myPos, targetPos)
+	local directDist = (myPos - targetPos).Magnitude
+	if directDist <= 2000 then
+		return nil
+	end
+	local portals = GetActiveSea3Portals()
+	if #portals == 0 then
+		return nil
+	end
+
+	local bestCost = directDist - 400 -- Chi di cong khi tiet kiem it nhat 400 studs
+	local bestStep = nil
+
+	-- 1-hop qua cong
+	for _, p in ipairs(portals) do
+		local cost = (myPos - p.gate.Position).Magnitude + (p.remote - targetPos).Magnitude
+		if cost < bestCost then
+			bestCost = cost
+			bestStep = p
+		end
+	end
+
+	-- 2-hop qua Castle (vd: Mansion -> Castle -> Hydra / Tiki)
+	for _, p1 in ipairs(portals) do
+		if p1.name:sub(-8) == "ToCastle" then
+			local d1 = (myPos - p1.gate.Position).Magnitude
+			for _, p2 in ipairs(portals) do
+				if p2.name:sub(1, 8) == "CastleTo" and p2.name ~= p1.name then
+					local cost = d1 + (p1.remote - p2.gate.Position).Magnitude + (p2.remote - targetPos).Magnitude
+					if cost < bestCost then
+						bestCost = cost
+						bestStep = p1
+					end
+				end
+			end
+		end
+	end
+
+	return bestStep
+end
+
+local function MoveToCFrame(targetCF, stopRadius, timeoutSec, abortFn, statusPrefix, allowPortal)
+	stopRadius = stopRadius or 8
+	timeoutSec = timeoutSec or 90
+	if allowPortal == nil then
+		allowPortal = true
+	end
+	local deadline = tick() + timeoutSec
+	local targetPos = typeof(targetCF) == "CFrame" and targetCF.Position or targetCF
+	local destCF = typeof(targetCF) == "CFrame" and targetCF or CFrame.new(targetCF)
+
+	while tick() < deadline do
+		if stopRequested or (abortFn and abortFn()) then
+			StopTween(false)
+			return false, stopRequested and "stopped" or "aborted"
+		end
+
+		local alive, _, hrp, hum = IsCharacterAlive()
+		if not alive then
+			StopTween(false)
+			task.wait(0.5)
+			continue
+		end
+
+		if hum.Sit then
+			hum.Sit = false
+			hum.Jump = true
+			task.wait(0.1)
+		end
+
+		if HandleSubmergedTransition(targetPos, hrp) then
+			continue
+		end
+
+		if World3 and CONFIG.UseSea3Portals and allowPortal and not isHovering and not inRaidActive and tick() >= sea3PortalState.cooldown then
+			local portal = PickBestSea3PortalStep(hrp.Position, targetPos)
+			if portal then
+				local stepLabel = statusPrefix and statusPrefix.step or "Di chuyển"
+				if (hrp.Position - portal.gate.Position).Magnitude > 18 then
+					local reached = MoveToCFrame(portal.gate, 12, 30, abortFn, { step = stepLabel, label = "Vào cổng " .. portal.name }, false)
+					if not reached then
+						if stopRequested then
+							return false, "stopped"
+						end
+						sea3PortalState.cooldown = tick() + 8
+						continue
+					end
+				end
+
+				local alive2, _, pHrp = IsCharacterAlive()
+				if alive2 then
+					local startPos = pHrp.Position
+					AddLog("Thử qua cổng: " .. portal.name)
+					pcall(function()
+						CommF_:InvokeServer("requestEntrance", portal.remote)
+					end)
+					local waitEnd = tick() + 3.5
+					local moved = false
+					while tick() < waitEnd and not stopRequested do
+						task.wait(0.25)
+						local okA, _, cHrp = IsCharacterAlive()
+						if okA and (cHrp.Position - startPos).Magnitude > 150 then
+							moved = true
+							break
+						end
+					end
+
+					if moved then
+						sea3PortalState.unverified = false
+						sea3PortalState.failCount = 0
+						sea3PortalState.cooldown = tick() + 2.5
+						AddLog("Đã qua cổng: " .. portal.name)
+						continue
+					else
+						sea3PortalState.failCount += 1
+						sea3PortalState.cooldown = tick() + 10
+						if portal.group == "tiki" then
+							sea3PortalState.tikiOpen = false
+							AddLog("Cổng Tiki chưa mở/không phản hồi, tắt Tiki")
+						elseif sea3PortalState.unverified or sea3PortalState.failCount >= 2 then
+							sea3PortalState.mainOpen = false
+							AddLog("Cổng Sea 3 chưa mở/không phản hồi -> bay thường")
+						end
+					end
+				end
+			end
+		end
+
+		local dist = (hrp.Position - targetPos).Magnitude
+		if statusPrefix then
+			SetStatus(statusPrefix.step, string.format("%s (còn %dm)", statusPrefix.label, math.floor(dist)), "info")
+		end
+
+		if dist <= stopRadius or dist <= 100 then
+			StopTween(false)
+			hrp.CFrame = destCF
+			return true
+		end
+
+		local speed = GetSafeTweenSpeed()
+		TpGhost.Position = hrp.Position
+		isTweening = true
+
+		local duration = math.max(dist / speed, 0.1)
+		local tw = TweenService:Create(
+			TpGhost,
+			TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
+			{ Position = targetPos }
+		)
+		currentTween = tw
+		tw:Play()
+
+		while tw.PlaybackState == Enum.PlaybackState.Playing do
+			task.wait(0.12)
+			if stopRequested or (abortFn and abortFn()) then
+				StopTween(false)
+				return false, stopRequested and "stopped" or "aborted"
+			end
+			local okAlive, _, curHrp = IsCharacterAlive()
+			if not okAlive or tick() >= deadline then
+				StopTween(false)
+				break
+			end
+			local curDist = (curHrp.Position - targetPos).Magnitude
+			if statusPrefix then
+				SetStatus(statusPrefix.step, string.format("%s (còn %dm)", statusPrefix.label, math.floor(curDist)), "info")
+			end
+			if curDist <= stopRadius then
+				StopTween(false)
+				curHrp.CFrame = destCF
+				return true
+			end
+		end
+	end
+
+	StopTween(false)
+	return false, "timeout"
+end
+
+-- ============================================================================
+-- 7. TIM NHAT TRAI, DOC TEN/GIA & CAT RUONG
+-- ============================================================================
+local fruitPriceCache = nil
+
+local function NormalizeFruitKey(name)
+	if type(name) ~= "string" then
+		return ""
+	end
+	local s = name:gsub("^%s+", ""):gsub("%s+$", "")
+	s = s:gsub("%s+Fruit$", "")
+	s = s:match("^([^%-]+)") or s
+	return s:lower():gsub("%s+", "")
+end
+
+local function BuildFruitPriceCache()
+	if fruitPriceCache then
+		return fruitPriceCache
+	end
+
+	local cache = {}
+	-- Chi dung CommF_ GetFruits (bo require ItemConfig/ItemReplicationService de tranh crash/treo tren mot so executor)
+	for _, args in ipairs({ { "GetFruits", false }, { "GetFruits" } }) do
+		local ok, list = pcall(function()
+			return CommF_:InvokeServer(unpack(args))
+		end)
+		if ok and type(list) == "table" then
+			for _, item in pairs(list) do
+				if type(item) == "table" and item.Name and item.Price then
+					local price = tonumber(item.Price)
+					if price then
+						cache[item.Name] = price
+						cache[NormalizeFruitKey(item.Name)] = price
+					end
+				end
+			end
+			if next(cache) then
+				break
+			end
+		end
+	end
+
+	if next(cache) then
+		fruitPriceCache = cache
+	else
+		AddLog("Cảnh báo: GetFruits không trả bảng giá")
+	end
+	return cache
+end
+
+local function LookupFruitCanonicalInfo(tool)
+	local cache = BuildFruitPriceCache()
+	local attrName = tool:GetAttribute("OriginalName")
+	local rawName = (type(attrName) == "string" and attrName ~= "") and attrName or tool.Name
+	local normKey = NormalizeFruitKey(rawName)
+	local price = cache[rawName] or cache[normKey] or cache[tool.Name] or cache[NormalizeFruitKey(tool.Name)]
+
+	local storeKeys = {}
+	local seen = {}
+	local function pushKey(k)
+		if type(k) == "string" and k ~= "" and not seen[k] then
+			seen[k] = true
+			table.insert(storeKeys, k)
+		end
+	end
+
+	pushKey(attrName)
+	-- Tim ten chuan dang "Flame-Flame" tu cache GetFruits (neu co)
+	for k in pairs(cache) do
+		if type(k) == "string" and k:find("-", 1, true) and NormalizeFruitKey(k) == normKey then
+			pushKey(k)
+			break
+		end
+	end
+	pushKey(tool.Name)
+	local base = rawName:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+Fruit$", "")
+	if base ~= "" and base:lower() ~= "fruit" and not base:find("-", 1, true) then
+		pushKey(base .. "-" .. base)
+	end
+
+	return rawName, price, storeKeys
+end
+
+local function IsFruitAlreadyInChest(storeKeys)
+	local ok, inv = pcall(function()
+		return CommF_:InvokeServer("getInventoryFruits")
+	end)
+	if not (ok and type(inv) == "table") then
+		return nil -- khong xac dinh duoc
+	end
+	local normTargets = {}
+	for _, k in ipairs(storeKeys) do
+		normTargets[NormalizeFruitKey(k)] = true
+	end
+	for _, item in pairs(inv) do
+		if type(item) == "table" and type(item.Name) == "string" then
+			if normTargets[NormalizeFruitKey(item.Name)] then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Tu kiem tra nhanh CONFIG va cac ham thuan khi nap script
+assert(type(CONFIG.KeepFruitAbovePrice) == "number" and CONFIG.KeepFruitAbovePrice >= 0, "[FruitRaidHop] KeepFruitAbovePrice phai la so >= 0")
+assert(type(CONFIG.ScriptFileName) == "string" and CONFIG.ScriptFileName ~= "", "[FruitRaidHop] ScriptFileName khong duoc de trong")
+assert(NormalizeFruitKey("  Flame Fruit ") == "flame" and NormalizeFruitKey("Dragon-Dragon") == "dragon", "[FruitRaidHop] Loi chuan hoa ten trai")
+assert(FormatBeli(2000000) == "2,000,000 Beli", "[FruitRaidHop] Loi dinh dang Beli")
+
+local function LookupFruitPrice(fruitName)
+	local cache = BuildFruitPriceCache()
+	return cache[fruitName] or cache[NormalizeFruitKey(fruitName)]
+end
+
+local function IsDroppedFruit(inst)
+	if not (inst and inst.Parent) then
+		return false
+	end
+	if not (inst:IsA("Tool") or inst:IsA("Model")) then
+		return false
+	end
+	return inst.Name:sub(-6) == " Fruit" or inst.Name == "Fruit "
+end
+
+local function GetDroppedFruitsSorted()
+	local _, _, hrp = IsCharacterAlive()
+	local myPos = hrp and hrp.Position or Vector3.zero
+	local found = {}
+
+	for _, child in ipairs(workspace:GetChildren()) do
+		if IsDroppedFruit(child) then
+			local handle = child:FindFirstChild("Handle") or child:FindFirstChildWhichIsA("BasePart")
+			if handle then
+				table.insert(found, {
+					Instance = child,
+					Handle   = handle,
+					Dist     = (handle.Position - myPos).Magnitude,
+				})
+			end
+		end
+	end
+
+	table.sort(found, function(a, b)
+		return a.Dist < b.Dist
+	end)
+	return found
+end
+
+local function GetPhysicalFruitsInBag()
+	local results = {}
+	local seen = {}
+	local char = LocalPlayer.Character
+	local bp   = LocalPlayer:FindFirstChild("Backpack")
+
+	for _, container in ipairs({ bp, char }) do
+		if container then
+			for _, child in ipairs(container:GetChildren()) do
+				if child:IsA("Tool") and not seen[child] then
+					local isFruit = child:FindFirstChild("EatRemote", true) ~= nil
+						or child:GetAttribute("OriginalName") ~= nil
+						or child.Name:sub(-6) == " Fruit"
+					if isFruit then
+						seen[child] = true
+						table.insert(results, child)
+					end
+				end
+			end
+		end
+	end
+	return results
+end
+
+local function FindLiveBagFruitByKey(name)
+	local targetKey = NormalizeFruitKey(name)
+	if targetKey == "" then
+		return nil
+	end
+	for _, t in ipairs(GetPhysicalFruitsInBag()) do
+		local raw = t:GetAttribute("OriginalName") or t.Name
+		if NormalizeFruitKey(raw) == targetKey or NormalizeFruitKey(t.Name) == targetKey then
+			return t
+		end
+	end
+	return nil
+end
+
+local function CollectAllFruits()
+	local pickedAny = false
+	local skipped = {}
+	local maxAttempts = 10
+
+	SetStatus("2/6 Quét trái", "Đang quét trái rơi trên bản đồ...", "info")
+
+	for _ = 1, maxAttempts do
+		if stopRequested then
+			return pickedAny
+		end
+
+		local fruits = GetDroppedFruitsSorted()
+		local target = nil
+		for _, entry in ipairs(fruits) do
+			if not skipped[entry.Instance] then
+				target = entry
+				break
+			end
+		end
+		if not target then
+			break
+		end
+
+		local inst   = target.Instance
+		local handle = target.Handle
+		AddLog("Thấy trái: " .. inst.Name .. " (" .. math.floor(target.Dist) .. "m)")
+
+		local ok, reason = MoveToCFrame(handle.CFrame, 6, 90, function()
+			return not (inst and inst.Parent and handle and handle.Parent)
+		end, { step = "2/6 Nhặt trái", label = "Bay tới " .. inst.Name })
+
+		if ok and inst.Parent and handle.Parent then
+			-- Khong dung firetouchinterest de tranh vang game tren mot so executor; cham truc tiep giong sv.lua L8459
+			local _, _, hrp = IsCharacterAlive()
+			if hrp then
+				hrp.CFrame = handle.CFrame * CFrame.new(0, 0.5, 0)
+				hrp.AssemblyLinearVelocity = Vector3.zero
+			end
+			local waitUntil = tick() + 3.0
+			while inst.Parent == workspace and tick() < waitUntil and not stopRequested do
+				local alive2, _, curHrp = IsCharacterAlive()
+				if alive2 and handle.Parent then
+					curHrp.CFrame = handle.CFrame
+					curHrp.AssemblyLinearVelocity = Vector3.zero
+				end
+				task.wait(0.2)
+			end
+			if inst.Parent == workspace then
+				AddLog("Chưa nhặt được " .. inst.Name .. ", bỏ qua")
+				skipped[inst] = true
+			else
+				pickedAny = true
+				AddLog("Đã nhặt: " .. inst.Name)
+				task.wait(0.6) -- Cho tool & OriginalName kip dong bo vao tui
+			end
+		else
+			AddLog("Bỏ qua " .. inst.Name .. " (" .. tostring(reason) .. ")")
+			skipped[inst] = true
+		end
+	end
+
+	return pickedAny
+end
+
+local function WaitOutCombat(maxWaitSec)
+	local deadline = tick() + (maxWaitSec or 25)
+	while tick() < deadline and not stopRequested do
+		local mainGui = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("Main")
+		local inCombat = mainGui and mainGui:FindFirstChild("InCombat")
+		if not (inCombat and inCombat.Visible) then
+			return true
+		end
+		local left = math.max(0, math.ceil(deadline - tick()))
+		SetStatus("3/6 Chờ combat", string.format("Đang dính InCombat, chờ tối đa %ds...", left), "warn")
+		task.wait(0.5)
+	end
+	return false
+end
+
+local function ProcessBagFruits()
+	local bagFruits = GetPhysicalFruitsInBag()
+	UpdateUIStats(#bagFruits)
+	if #bagFruits == 0 then
+		return "NONE", {}
+	end
+
+	local raidQueue = {}
+
+	for _, tool in ipairs(bagFruits) do
+		if stopRequested then
+			return "STOPPED", raidQueue
+		end
+
+		local originalName, price, storeKeys = LookupFruitCanonicalInfo(tool)
+		AddLog(string.format("Xử lý túi: %s | attr=%s | gia=%s", tool.Name, tostring(tool:GetAttribute("OriginalName")), FormatBeli(price)))
+
+		-- Neu het 25s van con InCombat thi dung han, khong do thua day kho / dot nham trai
+		local combatClear = WaitOutCombat(25)
+		if stopRequested then
+			return "STOPPED", raidQueue
+		end
+		if not combatClear then
+			local msg = string.format(
+				"⚠️ Vẫn đang InCombat sau 25s khi cầm trái %s (%s). Đã tạm dừng để không báo sai đầy kho hoặc mất trái!",
+				originalName,
+				FormatBeli(price)
+			)
+			SetStatus("TẠM DỪNG", "Kẹt InCombat, chưa dám cất/đổi trái", "warn")
+			AddLog("Kẹt InCombat với " .. originalName)
+			SendTelegram(msg)
+			return "HOLD_COMBAT", raidQueue
+		end
+
+		local alive = IsCharacterAlive()
+		if not alive or not (tool.Parent == LocalPlayer.Backpack or tool.Parent == LocalPlayer.Character) then
+			if alive and FindLiveBagFruitByKey(originalName) then
+				AddLog("Bỏ qua bản copy cũ của " .. originalName .. " (trái thật vẫn trong túi)")
+			else
+				AddLog("Không thấy trái " .. originalName .. " trong túi nữa (có thể đã chết/mất)")
+			end
+			continue
+		end
+
+		SetStatus("3/6 Cất rương", "Đang thử cất " .. originalName .. " (" .. FormatBeli(price) .. ")", "info")
+
+		-- Thu tat ca khoa ten hop le (vd OriginalName, "Flame-Flame", tool.Name)
+		local okStore, storeRes = false, nil
+		local triedKeys = {}
+		for _, key in ipairs(storeKeys) do
+			if stopRequested then
+				return "STOPPED", raidQueue
+			end
+			table.insert(triedKeys, key)
+			okStore, storeRes = pcall(function()
+				return CommF_:InvokeServer("StoreFruit", key, tool)
+			end)
+			task.wait(0.8)
+			if tool.Parent ~= LocalPlayer.Backpack and tool.Parent ~= LocalPlayer.Character then
+				originalName = key
+				break
+			end
+			AddLog(string.format("StoreFruit('%s') -> ok=%s res=%s", key, tostring(okStore), tostring(storeRes):sub(1, 30)))
+		end
+
+		local stillAlive = IsCharacterAlive()
+		local stillHeld = tool.Parent == LocalPlayer.Backpack or tool.Parent == LocalPlayer.Character
+
+		if not stillAlive and not stillHeld then
+			AddLog("Nhân vật chết đúng lúc cất " .. originalName .. ", không xác nhận được")
+			SendTelegram(string.format("⚠️ Nhân vật chết khi đang cất trái %s (%s) — hãy kiểm tra kho trong game!", originalName, FormatBeli(price)))
+			return "HOLD_DEAD", raidQueue
+		end
+
+		if okStore and not stillHeld then
+			stats.stored += 1
+			AddLog("Đã cất: " .. originalName .. " (" .. FormatBeli(price) .. ")")
+			SetStatus("4/6 Telegram", "Đang báo đã cất " .. originalName, "ok")
+			SendTelegram(string.format(
+				"✅ Da nhat & cat ruong\nTrai: %s\nGia: %s\nTai khoan: %s\nSea: %d",
+				originalName,
+				FormatBeli(price),
+				LocalPlayer.Name,
+				CURRENT_SEA
+			))
+		else
+			if not okStore then
+				AddLog("Lỗi StoreFruit: " .. tostring(storeRes))
+				SetStatus("TẠM DỪNG", "Lỗi gọi StoreFruit, giữ trái an toàn", "err")
+				SendTelegram(string.format("⚠️ Lỗi khi gọi StoreFruit cho %s (%s). Đã dừng đổi server để giữ trái!", originalName, FormatBeli(price)))
+				return "HOLD_ERROR", raidQueue
+			end
+
+			-- Kiem tra xem kho co THUC SU co trai nay chua (tranh dot nham trai moi do loi ten/remote)
+			local inChest = IsFruitAlreadyInChest(storeKeys)
+			if inChest == false then
+				SetStatus("TẠM DỪNG (Store)", "Chưa cất được " .. originalName .. " (kho chưa có)", "err")
+				AddLog("Kho chưa có " .. originalName .. ", keys=" .. table.concat(triedKeys, ","))
+				SendTelegram(string.format(
+					"⚠️ Khong cat duoc trai %s (%s) du kho chua co! Keys=%s | Res=%s -> Da dung de khong mat/dot nham trai!",
+					originalName,
+					FormatBeli(price),
+					table.concat(triedKeys, ", "),
+					tostring(storeRes)
+				))
+				return "HOLD_STORE_UNKNOWN", raidQueue
+			end
+
+			stats.dup += 1
+			if not price or price > CONFIG.KeepFruitAbovePrice then
+				SetStatus("TẠM DỪNG (>2M)", "Giữ trái hiếm: " .. originalName .. " (" .. FormatBeli(price) .. ")", "warn")
+				AddLog("GIỮ TRÁI: " .. originalName .. " — dừng hop!")
+				SendTelegram(string.format(
+					"🚨 TRAI HIEM / CHUA RO GIA (> 2M)!\nTrai: %s\nGia: %s\nTrang thai: Khong cat duoc vao ruong (inChest=%s).\n-> DA TAM DUNG DOI SERVER de giu trai trong tui (%s - Sea %d)!",
+					originalName,
+					FormatBeli(price),
+					tostring(inChest),
+					LocalPlayer.Name,
+					CURRENT_SEA
+				))
+				return "HOLD_RARE", raidQueue
+			else
+				AddLog("Trùng/đầy rương: " .. originalName .. " -> Raid")
+				SetStatus("4/6 Telegram", "Trùng " .. originalName .. " -> chuẩn bị Raid", "warn")
+				SendTelegram(string.format(
+					"📦 Khong cat duoc (day kho / trung trai)\nTrai: %s (%s)\n-> Chuyen sang di Raid (Sea %d | %s)",
+					originalName,
+					FormatBeli(price),
+					CURRENT_SEA,
+					LocalPlayer.Name
+				))
+				table.insert(raidQueue, {
+					Tool  = tool,
+					Name  = originalName,
+					Price = price,
+				})
+			end
+		end
+		UpdateUIStats(#GetPhysicalFruitsInBag())
+	end
+
+	return "OK", raidQueue
+end
+
+-- ============================================================================
+-- 8. DI RAID KHI TRAI BI TRUNG <= 2M BELI (SEA 2 / SEA 3)
+-- ============================================================================
+local BOSS_NAMES = {
+	["The Gorilla King"] = true, ["Chef"] = true, ["The Saw"] = true, ["Yeti"] = true,
+	["Mob Leader"] = true, ["Vice Admiral"] = true, ["Saber Expert"] = true, ["Warden"] = true,
+	["Chief Warden"] = true, ["Swan"] = true, ["Magma Admiral"] = true, ["Fishman Lord"] = true,
+	["Wysper"] = true, ["Thunder God"] = true, ["Cyborg"] = true, ["Ice Admiral"] = true,
+	["Greybeard"] = true, ["Diamond"] = true, ["Jeremy"] = true, ["Orbitus"] = true,
+	["Don Swan"] = true, ["Smoke Admiral"] = true, ["Awakened Ice Admiral"] = true,
+	["Tide Keeper"] = true, ["Darkbeard"] = true, ["Cursed Captain"] = true, ["Order"] = true,
+	["Stone"] = true, ["Hydra Leader"] = true, ["Kilo Admiral"] = true, ["Captain Elephant"] = true,
+	["Beautiful Pirate"] = true, ["Cake Queen"] = true, ["Longma"] = true, ["Soul Reaper"] = true,
+}
+
+local function EquipByToolTip(toolTip)
+	local char = LocalPlayer.Character
+	if not char then
+		return
+	end
+	local held = char:FindFirstChildOfClass("Tool")
+	if held and held.ToolTip == toolTip then
+		return
+	end
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not (bp and hum) then
+		return
+	end
+	for _, t in ipairs(bp:GetChildren()) do
+		if t:IsA("Tool") and t.ToolTip == toolTip then
+			hum:EquipTool(t)
+			return
+		end
+	end
+end
+
+local function EquipByName(name)
+	local char = LocalPlayer.Character
+	local bp   = LocalPlayer:FindFirstChild("Backpack")
+	local hum  = char and char:FindFirstChildOfClass("Humanoid")
+	if not (char and bp and hum) then
+		return false
+	end
+	if char:FindFirstChild(name) then
+		return true
+	end
+	local t = bp:FindFirstChild(name)
+	if t then
+		hum:EquipTool(t)
+		return true
+	end
+	return false
+end
+
+local function HasChip()
+	local char = LocalPlayer.Character
+	local bp   = LocalPlayer:FindFirstChild("Backpack")
+	return (bp and bp:FindFirstChild("Special Microchip"))
+		or (char and char:FindFirstChild("Special Microchip"))
+end
+
+local function ResolveChipName()
+	local choice = CONFIG.RaidChip or "Flame"
+	if choice ~= "Auto" then
+		return choice
+	end
+	local ok, raidsData = pcall(function()
+		return require(ReplicatedStorage:WaitForChild("Raids"))
+	end)
+	local currentFruit = ""
+	pcall(function()
+		currentFruit = LocalPlayer.Data.DevilFruit.Value:match("([^%-: ]+)$") or ""
+	end)
+	if ok and type(raidsData) == "table" then
+		for _, list in ipairs({ raidsData.raids or {}, raidsData.advancedRaids or {} }) do
+			for _, chip in ipairs(list) do
+				if chip == currentFruit then
+					return chip
+				end
+			end
+		end
+	end
+	return "Flame"
+end
+
+local function GetRaidLabAndModel()
+	local map = workspace:FindFirstChild("Map")
+	if not map then
+		return nil, nil
+	end
+	local container, refPos, entryCF
+	if World2 then
+		container = map:FindFirstChild("CircleIsland")
+		refPos    = Vector3.new(-6556, 310, -4749.50684)
+		entryCF   = CFrame.new(-6556, 310, -4749.50684)
+	elseif World3 then
+		container = map:FindFirstChild("Boat Castle")
+		refPos    = Vector3.new(-5017.40869, 314.844055, -2823.0127)
+		entryCF   = CFrame.new(-5017.40869, 314.844055, -2823.0127)
+	else
+		return nil, nil
+	end
+	if not container then
+		return entryCF, nil
+	end
+
+	local bestDist = math.huge
+	local bestModel = nil
+	for _, child in ipairs(container:GetChildren()) do
+		if child.Name == "RaidSummon2" then
+			local d = (child:GetPivot().Position - refPos).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestModel = child
+			end
+		end
+	end
+	return entryCF, bestModel
+end
+
+local function FindRaidIslandAndIndex()
+	local _, _, hrp = IsCharacterAlive()
+	local wo = workspace:FindFirstChild("_WorldOrigin")
+	local locations = wo and wo:FindFirstChild("Locations")
+	if not (hrp and locations) then
+		return nil, 0
+	end
+
+	local nearestDist = math.huge
+	local currentIdx  = 0
+	local highestIdx  = 0
+	local targetPart  = nil
+
+	for _, child in ipairs(locations:GetChildren()) do
+		local idx = tonumber(string.match(child.Name, "Island (%d+)"))
+		if idx then
+			local d = (child.Position - hrp.Position).Magnitude
+			if d < nearestDist then
+				nearestDist = d
+				currentIdx = idx
+			end
+			if d <= 2000 and idx > highestIdx then
+				highestIdx = idx
+				targetPart = child
+			end
+		end
+	end
+	return targetPart, currentIdx
+end
+
+local function FindNearestEnemy(maxDist)
+	maxDist = maxDist or 1000
+	local _, _, hrp = IsCharacterAlive()
+	local enemies = workspace:FindFirstChild("Enemies")
+	if not (hrp and enemies) then
+		return nil
+	end
+
+	local bestDist = maxDist
+	local bestMob  = nil
+	for _, mob in ipairs(enemies:GetChildren()) do
+		local mHrp = mob:FindFirstChild("HumanoidRootPart")
+		local mHum = mob:FindFirstChildOfClass("Humanoid")
+		if mHrp and mHum and mHum.Health > 0 then
+			local d = (mHrp.Position - hrp.Position).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestMob = mob
+			end
+		end
+	end
+	return bestMob
+end
+
+local function PullNearbyMobs(anchorPos)
+	local enemies = workspace:FindFirstChild("Enemies")
+	if not enemies then
+		return
+	end
+	if CONFIG.UseUnsafeSimulationRadius and sethiddenproperty then
+		pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 2000)
+	end
+	local count = 0
+	for _, mob in ipairs(enemies:GetChildren()) do
+		if count >= 6 then
+			break
+		end
+		local mHrp = mob:FindFirstChild("HumanoidRootPart")
+		local mHum = mob:FindFirstChildOfClass("Humanoid")
+		if mHrp and mHum and mHum.Health > 0 and not BOSS_NAMES[mob.Name] then
+			if (mHrp.Position - anchorPos).Magnitude <= 250 and not mHrp.Anchored then
+				local okNet = (mHrp.ReceiveAge == 0)
+				if isnetworkowner then
+					local ok, owned = pcall(isnetworkowner, mHrp)
+					if ok then
+						okNet = owned
+					end
+				end
+				if okNet then
+					count += 1
+					mHum.WalkSpeed = 0
+					mHum.JumpPower = 0
+					mHum.PlatformStand = true
+					mHrp.CanCollide = false
+					mHrp.CFrame = CFrame.new(anchorPos)
+					mHrp.AssemblyLinearVelocity = Vector3.zero
+				end
+			end
+		end
+	end
+end
+
+local cachedNetModule = nil
+local function FastHitTarget(targetHrp)
+	if not (targetHrp and targetHrp.Parent) then
+		return
+	end
+	local ok = pcall(function()
+		if not cachedNetModule then
+			cachedNetModule = require(ReplicatedStorage.Modules.Net)
+		end
+		local regAtk = ReplicatedStorage.Modules.Net:FindFirstChild("RE/RegisterAttack")
+		if regAtk then
+			regAtk:FireServer(0.1)
+		end
+		local regHit = cachedNetModule:RemoteEvent("RegisterHit", true)
+		if regHit then
+			regHit:FireServer(targetHrp)
+		end
+	end)
+	if not ok then
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton1(Vector2.new(0, 0))
+		end)
+	end
+end
+
+local function IsRaidTimerActive()
+	local ok, visible = pcall(function()
+		return LocalPlayer.PlayerGui.Main.TopHUDList.RaidTimer.Visible
+	end)
+	return ok and visible == true
+end
+
+local function HasAnyProtectedRareFruitInBag()
+	for _, t in ipairs(GetPhysicalFruitsInBag()) do
+		local name  = t:GetAttribute("OriginalName") or t.Name
+		local price = LookupFruitPrice(name)
+		if not price or price > CONFIG.KeepFruitAbovePrice then
+			return true, name
+		end
+	end
+	return false
+end
+
+local function RunRaidWithFruit(fruitEntry)
+	if stopRequested then
+		return false, "STOPPED"
+	end
+	if World1 then
+		SetStatus("TẠM DỪNG (Sea 1)", "Sea 1 không có Raid, giữ " .. fruitEntry.Name, "warn")
+		AddLog("Sea 1 không có phòng Raid")
+		SendTelegram(string.format(
+			"⚠️ Dang o Sea 1 khong co phong Raid!\nTrai trung: %s (%s)\n-> Da dung de khong lam mat trai khi doi server.",
+			fruitEntry.Name,
+			FormatBeli(fruitEntry.Price)
+		))
+		return false, "SEA1_NO_RAID"
+	end
+
+	-- Kiem tra lai trai con trong tui (cap nhat neu game tao lai Tool instance khac cung ten)
+	if not HasChip() and fruitEntry.Tool and fruitEntry.Tool.Parent ~= LocalPlayer.Backpack and fruitEntry.Tool.Parent ~= LocalPlayer.Character then
+		local liveTool = FindLiveBagFruitByKey(fruitEntry.Name)
+		if liveTool then
+			fruitEntry.Tool = liveTool
+		else
+			AddLog("Trái " .. fruitEntry.Name .. " không còn trong túi, bỏ qua lượt này")
+			return true, "ALREADY_USED"
+		end
+	end
+
+	local hasRare, rareName = HasAnyProtectedRareFruitInBag()
+	if hasRare then
+		SetStatus("TẠM DỪNG (>2M)", "Có trái hiếm trong túi: " .. tostring(rareName), "warn")
+		SendTelegram("⚠️ Phat hien co trai > 2M (" .. tostring(rareName) .. ") trong tui, huy doi chip de tranh mat trai!")
+		return false, "PROTECTED_FRUIT_IN_BAG"
+	end
+
+	local entryCF, raidModel = GetRaidLabAndModel()
+	if not entryCF then
+		return false, "NO_LAB"
+	end
+
+	local chipName = ResolveChipName()
+
+	-- Raid nang cao (Dough/Phoenix) trong sv.lua L15944 doi trai > 1M va < 2M
+	if (chipName == "Dough" or chipName == "Phoenix") and (not fruitEntry.Price or fruitEntry.Price <= 1000000 or fruitEntry.Price >= 2000000) then
+		SetStatus("TẠM DỪNG (Chip)", "Trái " .. fruitEntry.Name .. " không khớp giá chip " .. chipName, "warn")
+		SendTelegram(string.format("⚠️ Chip %s can trai >1M va <2M (dang cam %s = %s). Dung de khong ket!", chipName, fruitEntry.Name, FormatBeli(fruitEntry.Price)))
+		return false, "CHIP_PRICE_MISMATCH"
+	end
+
+	-- 1. Neu chua co chip thi mua bang trai trung
+	if not HasChip() then
+		MoveToCFrame(entryCF, 15, 90, nil, { step = "5/6 Mua chip Raid", label = "Bay tới phòng Raid" })
+		if stopRequested then
+			return false, "STOPPED"
+		end
+		local tryBuy = 0
+		while not HasChip() and tryBuy < 5 and not stopRequested do
+			tryBuy += 1
+			SetStatus("5/6 Mua chip Raid", string.format("Thử đổi chip %s (%d/5)...", chipName, tryBuy), "info")
+			if tryBuy >= 2 and fruitEntry.Tool and fruitEntry.Tool.Parent == LocalPlayer.Backpack then
+				EquipByName(fruitEntry.Tool.Name)
+				task.wait(0.2)
+			end
+			local okBuy, buyRes = pcall(function()
+				return CommF_:InvokeServer("RaidsNpc", "Select", chipName)
+			end)
+			AddLog(string.format("RaidsNpc(%s) #%d -> %s", chipName, tryBuy, tostring(okBuy and buyRes or buyRes):sub(1, 28)))
+			task.wait(0.8)
+		end
+	end
+
+	if not HasChip() then
+		SetStatus("TẠM DỪNG (Chip)", "Không đổi được chip " .. chipName, "err")
+		AddLog("Đổi chip " .. chipName .. " thất bại")
+		SendTelegram(string.format(
+			"⚠️ Khong doi duoc chip Raid (%s) bang trai %s (co the do thieu Lv 1100, cooldown, hoac game tu choi). Dung de bao toan trai!",
+			chipName,
+			fruitEntry.Name
+		))
+		return false, "BUY_CHIP_FAILED"
+	end
+
+	if type(fireclickdetector) ~= "function" then
+		SetStatus("TẠM DỪNG (Raid)", "Executor thiếu fireclickdetector", "err")
+		AddLog("Thiếu fireclickdetector — hãy bấm nút bắt đầu Raid tay")
+		SendTelegram("⚠️ Đã có chip nhưng executor không hỗ trợ fireclickdetector để bấm nút bắt đầu Raid!")
+		return false, "NO_FIRECLICKDETECTOR"
+	end
+
+	-- 2. Di toi dung nut ClickDetector & bam bat dau
+	MoveToCFrame(entryCF, 10, 60, nil, { step = "5/6 Vào Raid", label = "Bay vào phòng Summon" })
+	EquipByName("Special Microchip")
+	task.wait(0.3)
+
+	local startDeadline = tick() + 25
+	while not IsRaidTimerActive() and tick() < startDeadline and not stopRequested do
+		local _, curModel = GetRaidLabAndModel()
+		raidModel = curModel or raidModel
+		local btn = raidModel and raidModel:FindFirstChild("Button")
+		local main = btn and btn:FindFirstChild("Main")
+		local cd = main and main:FindFirstChildOfClass("ClickDetector")
+		if main and cd then
+			local alive, _, hrp = IsCharacterAlive()
+			if alive and (hrp.Position - main.Position).Magnitude > 14 then
+				MoveToCFrame(main.CFrame * CFrame.new(0, 3, 0), 8, 20)
+			end
+			EquipByName("Special Microchip")
+			pcall(fireclickdetector, cd)
+		end
+		SetStatus("5/6 Bắt đầu Raid", "Đang bấm nút kích hoạt Raid " .. chipName .. "...", "info")
+		task.wait(1.5)
+	end
+
+	if not IsRaidTimerActive() then
+		SetStatus("TẠM DỪNG (Raid)", "Không bật được RaidTimer sau 25s", "err")
+		SendTelegram("⚠️ Da co chip nhung khong bam bat dau Raid duoc (hoac chua thay RaidTimer). Tam dung!")
+		return false, "START_RAID_FAILED"
+	end
+
+	AddLog("Bắt đầu Raid " .. chipName .. " (" .. fruitEntry.Name .. ")")
+	SendTelegram(string.format("⚔️ Da bat dau Raid [%s] bang trai trung: %s", chipName, fruitEntry.Name))
+
+	-- 3. Danh qua 5 dao cho toi khi het Raid
+	inRaidActive = true
+	local raidTimeout = tick() + 900
+	local noTimerSince = nil
+
+	while tick() < raidTimeout and not stopRequested do
+		local raidIsland, islandIdx = FindRaidIslandAndIndex()
+		local timerActive = IsRaidTimerActive()
+		if not timerActive then
+			noTimerSince = noTimerSince or tick()
+			if not raidIsland or (tick() - noTimerSince) >= 8 then
+				break
+			end
+		else
+			noTimerSince = nil
+		end
+
+		SetStatus("5/6 Đang Raid", string.format("Chip: %s | Đảo: %d/5 | Timer: %s", chipName, islandIdx, timerActive and "ON" or "OFF"), "info")
+
+		local enemy = FindNearestEnemy(1200)
+		if enemy then
+			local mHrp = enemy:FindFirstChild("HumanoidRootPart")
+			local mHum = enemy:FindFirstChildOfClass("Humanoid")
+			while enemy.Parent and mHrp and mHum and mHum.Health > 0 and tick() < raidTimeout and not stopRequested do
+				local alive, _, hrp = IsCharacterAlive()
+				if not alive then
+					isHovering = false
+					StopTween(false)
+					SetStatus("5/6 Đang Raid", "Nhân vật chết, chờ hồi sinh...", "warn")
+					task.wait(0.8)
+					break
+				end
+
+				local hoverCF = mHrp.CFrame * CFrame.new(0, CONFIG.FarmHeight, 0)
+				if (hrp.Position - hoverCF.Position).Magnitude > 80 then
+					isHovering = false
+					MoveToCFrame(hoverCF, 12, 20, function()
+						return not (enemy.Parent and mHum.Health > 0)
+					end, { step = "5/6 Đang Raid", label = "Bay tới quái Đảo " .. tostring(islandIdx) })
+				else
+					isHovering = true
+					StopTween(true)
+					hrp.CFrame = hoverCF * CFrame.Angles(0, math.pi, 0)
+					hrp.AssemblyLinearVelocity = Vector3.zero
+				end
+
+				EquipByToolTip(CONFIG.WeaponType)
+				PullNearbyMobs(mHrp.Position)
+
+				if islandIdx > 3 then
+					pcall(function()
+						mHum:ChangeState(15)
+						if CONFIG.UseUnsafeSimulationRadius and sethiddenproperty then
+							sethiddenproperty(LocalPlayer, "SimulationRadius", 2000)
+						end
+					end)
+				end
+				FastHitTarget(mHrp)
+
+				task.wait(0.08)
+			end
+		elseif raidIsland then
+			isHovering = false
+			local alive, _, hrp = IsCharacterAlive()
+			if alive and (raidIsland.Position - hrp.Position).Magnitude > 140 then
+				MoveToCFrame(raidIsland.CFrame * CFrame.new(0, 60, 0), 25, 30, nil, { step = "5/6 Đang Raid", label = "Qua Đảo " .. tostring(islandIdx) })
+			else
+				task.wait(0.4)
+			end
+		else
+			isHovering = false
+			task.wait(0.5)
+		end
+	end
+
+	inRaidActive = false
+	StopTween(false)
+	if stopRequested then
+		return false, "STOPPED"
+	end
+
+	stats.raided += 1
+	UpdateUIStats(#GetPhysicalFruitsInBag())
+	AddLog("Xong Raid " .. chipName)
+	SendTelegram(string.format("🏆 Da ket thuc Raid [%s] (trai: %s)! Chuan bi doi server...", chipName, fruitEntry.Name))
+	task.wait(2)
+	return true
+end
+
+-- ============================================================================
+-- 9. TU NAP LAI KHI TELEPORT & DOI SERVER NGAU NHIEN (__ServerBrowser)
+-- ============================================================================
+local function SerializeFruitCfg()
+	if type(env.FRUIT_CFG) ~= "table" then
+		return nil
+	end
+	local parts = {}
+	for k, v in pairs(env.FRUIT_CFG) do
+		if type(k) == "string" and k:match("^[A-Za-z_][A-Za-z0-9_]*$") then
+			local tv = type(v)
+			if tv == "string" then
+				table.insert(parts, string.format("%s=%q", k, v))
+			elseif tv == "number" or tv == "boolean" then
+				table.insert(parts, string.format("%s=%s", k, tostring(v)))
+			end
+		end
+	end
+	return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local warnedMissingScriptFile = false
+local function QueueSelfOnTeleport()
+	local qot = (syn and syn.queue_on_teleport) or queue_on_teleport or (fluxus and fluxus.queue_on_teleport)
+	if type(qot) ~= "function" then
+		if not warnedMissingScriptFile then
+			warnedMissingScriptFile = true
+			AddLog("Executor thiếu queue_on_teleport (dùng autoexec)")
+		end
+		return false
+	end
+
+	local candidatePath = nil
+	if isfile then
+		if isfile(CONFIG.ScriptFileName) then
+			candidatePath = CONFIG.ScriptFileName
+		elseif isfile(CONFIG.DataFolder .. "/" .. CONFIG.ScriptFileName) then
+			candidatePath = CONFIG.DataFolder .. "/" .. CONFIG.ScriptFileName
+		end
+	end
+
+	-- Uu tien nap tu RemoteUrl neu truyen FRUIT_CFG hoac khong co file local
+	local remoteUrl = tostring(CONFIG.RemoteUrl or "")
+	if remoteUrl ~= "" and (type(env.FRUIT_CFG) == "table" or not candidatePath) then
+		local serialized = SerializeFruitCfg()
+		local cfgLine = serialized and ("getgenv().FRUIT_CFG=" .. serialized .. "\n") or ""
+		local payload = string.format(
+			"repeat task.wait(0.5) until game:IsLoaded()\n%sloadstring(game:HttpGet(%q))()",
+			cfgLine,
+			remoteUrl
+		)
+		local ok = pcall(qot, payload)
+		if ok then
+			AddLog("Đã xếp tự chạy lại từ GitHub")
+		end
+		return ok
+	end
+
+	if candidatePath then
+		local payload = string.format(
+			"repeat task.wait(0.5) until game:IsLoaded()\nloadstring(readfile(%q))()",
+			candidatePath
+		)
+		return pcall(qot, payload)
+	end
+
+	if not warnedMissingScriptFile then
+		warnedMissingScriptFile = true
+		AddLog("Không thấy file trong workspace (ok nếu chạy autoexec)")
+	end
+	return false
+end
+
+local function FetchServerList()
+	local sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+	local servers = {}
+	local diag = { ok = 0, fail = 0, raw = 0, sampleErr = nil, sampleType = nil }
+	if not sb then
+		diag.sampleErr = "no __ServerBrowser"
+		return nil, servers, diag
+	end
+
+	local done = 0
+	local totalPages = 20
+
+	for page = 1, totalPages do
+		task.delay(page / 40, function()
+			local ok, res = pcall(function()
+				return sb:InvokeServer(page)
+			end)
+			if ok then
+				diag.ok += 1
+				if type(res) == "table" then
+					for jobId, info in pairs(res) do
+						diag.raw += 1
+						servers[tostring(jobId)] = type(info) == "table" and info or {}
+					end
+				elseif diag.sampleType == nil then
+					diag.sampleType = type(res) .. ":" .. tostring(res):sub(1, 30)
+				end
+			else
+				diag.fail += 1
+				if diag.sampleErr == nil then
+					diag.sampleErr = tostring(res):sub(1, 45)
+				end
+			end
+			done += 1
+		end)
+	end
+
+	local waitDeadline = tick() + 12
+	while done < totalPages and tick() < waitDeadline and not stopRequested do
+		task.wait(0.1)
+	end
+
+	return sb, servers, diag
+end
+
+local function FetchRobloxServerPage(sortOrder, cursor)
+	local url = string.format(
+		"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100%s",
+		game.PlaceId,
+		sortOrder,
+		cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+	)
+	local body, errInfo = nil, nil
+
+	if httpRequest then
+		local ok, res = pcall(function()
+			return httpRequest({ Url = url, Method = "GET" })
+		end)
+		if ok and type(res) == "table" then
+			if res.StatusCode == 200 or res.StatusCode == nil then
+				body = res.Body
+			else
+				errInfo = "HTTP " .. tostring(res.StatusCode)
+			end
+		elseif ok and type(res) == "string" then
+			body = res
+		else
+			errInfo = tostring(res):sub(1, 40)
+		end
+	end
+
+	if not body and not (errInfo == "HTTP 429") then
+		local ok, res = pcall(function()
+			return game:HttpGet(url)
+		end)
+		if ok and type(res) == "string" then
+			body = res
+		else
+			errInfo = errInfo or tostring(res):sub(1, 40)
+		end
+	end
+
+	if not body then
+		return nil, nil, errInfo or "no body"
+	end
+
+	local okDec, decoded = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+	if not (okDec and type(decoded) == "table" and type(decoded.data) == "table") then
+		return nil, nil, "bad json"
+	end
+
+	return decoded.data, (type(decoded.nextPageCursor) == "string" and decoded.nextPageCursor ~= "" and decoded.nextPageCursor or nil), nil
+end
+
+local function FetchRobloxPublicServers()
+	local servers = {}
+	local targetCount = 0
+	local lastErr = nil
+	local minP = tonumber(CONFIG.MinPlayers) or 2
+	local maxP = tonumber(CONFIG.MaxPlayers) or 10
+
+	-- Quet ca Asc (it nguoi) va Desc (dong nguoi) de gom server trong khoang MinPlayers..MaxPlayers
+	-- thay vi chi lay trang 1 Desc (toan 11/12) hoac trang 1 Asc (toan 1/12)
+	local orders = { "Asc", "Desc" }
+	for _, order in ipairs(orders) do
+		local cursor = nil
+		local maxPages = (order == "Asc") and 3 or 2
+		for _ = 1, maxPages do
+			if stopRequested then
+				break
+			end
+			local data, nextCursor, err = FetchRobloxServerPage(order, cursor)
+			if err then
+				lastErr = err
+				if err == "HTTP 429" then
+					return servers, lastErr
+				end
+				break
+			end
+			for _, item in ipairs(data or {}) do
+				if type(item) == "table" and type(item.id) == "string" and not servers[item.id] then
+					local playing = tonumber(item.playing)
+					servers[item.id] = {
+						Count = playing,
+						Max   = tonumber(item.maxPlayers),
+					}
+					if playing and playing >= minP and playing <= maxP then
+						targetCount += 1
+					end
+				end
+			end
+			if targetCount >= 25 or not nextCursor then
+				break
+			end
+			cursor = nextCursor
+			task.wait(0.25)
+		end
+		if targetCount >= 25 then
+			break
+		end
+	end
+
+	if next(servers) == nil then
+		return {}, lastErr or "no servers"
+	end
+	return servers, nil
+end
+
+local function ClearTeleportErrorIfAny()
+	local found = false
+	local errCode = nil
+	pcall(function()
+		local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
+		local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
+		local err = overlay and overlay:FindFirstChild("ErrorPrompt")
+		if err and err.Visible then
+			found = true
+			local texts = {}
+			for _, label in ipairs(err:GetDescendants()) do
+				if label:IsA("TextLabel") then
+					table.insert(texts, label.Text)
+				end
+			end
+			local fullText = table.concat(texts, " ")
+			errCode = fullText:match("Error Code:%s*(%d+)") or fullText:match("(%d%d%d)")
+			GuiService:ClearError()
+			-- Doi popup that su dong truoc khi thu server khac (giong sv.lua L1014-L1018)
+			local closeEnd = tick() + 2.5
+			while err.Parent and err.Visible and tick() < closeEnd do
+				task.wait(0.1)
+			end
+		end
+	end)
+	return found, errCode
+end
+
+local function BuildCandidates(servers, visited, maxPlayers)
+	local preferred = {}
+	local fallback = {}
+	local curJob = tostring(game.JobId)
+	local minP = tonumber(CONFIG.MinPlayers) or 2
+	local maxP = tonumber(CONFIG.MaxPlayers) or (maxPlayers - 1)
+	for jobId, info in pairs(servers) do
+		local idStr = tostring(jobId)
+		local count = (type(info) == "table" and tonumber(info.Count or info.playing)) or nil
+		local cap = (type(info) == "table" and tonumber(info.Max or info.maxPlayers)) or maxPlayers
+		local hasSlot = (count == nil) or (count < cap)
+		if idStr ~= curJob and idStr ~= "" and not visited[idStr] and hasSlot then
+			local entry = { JobId = idStr, Count = count or -1 }
+			if count == nil or (count >= minP and count <= maxP) then
+				table.insert(preferred, entry)
+			else
+				table.insert(fallback, entry)
+			end
+		end
+	end
+	if #preferred > 0 then
+		return preferred
+	end
+	return fallback
+end
+
+local function HopToNextServer()
+	MarkServerVisited(game.JobId)
+	local visited = LoadVisitedServers()
+	local maxPlayers = Players.MaxPlayers or 12
+	local queued = false
+
+	while not stopRequested do
+		SetStatus("6/6 Đổi server", "Đang lấy danh sách server...", "info")
+		local sb, servers, diag = FetchServerList()
+		if stopRequested then
+			return
+		end
+
+		local source = "SB"
+		local candidates = BuildCandidates(servers, visited, maxPlayers)
+
+		if #candidates == 0 and next(servers) ~= nil then
+			visited = {}
+			if writefile then
+				EnsureDataFolder()
+				pcall(writefile, VISITED_FILE, "{}")
+			end
+			candidates = BuildCandidates(servers, visited, maxPlayers)
+		end
+
+		-- Fallback sang Roblox Public Servers API neu __ServerBrowser tra rong/loi
+		if #candidates == 0 then
+			local detail = diag.sampleErr or diag.sampleType or ("ok=" .. diag.ok .. ",raw=" .. diag.raw)
+			AddLog("SB trống (" .. tostring(detail) .. "), thử API Roblox")
+			local apiServers, apiErr = FetchRobloxPublicServers()
+			if stopRequested then
+				return
+			end
+			source = "API"
+			candidates = BuildCandidates(apiServers, visited, maxPlayers)
+			if #candidates == 0 and next(apiServers) ~= nil then
+				visited = {}
+				if writefile then
+					EnsureDataFolder()
+					pcall(writefile, VISITED_FILE, "{}")
+				end
+				candidates = BuildCandidates(apiServers, visited, maxPlayers)
+			end
+			if #candidates == 0 then
+				local reason = apiErr or ("API raw=0")
+				SetStatus("6/6 Đổi server", "Không lấy được server (" .. tostring(reason) .. ")", "warn")
+				AddLog("API Roblox trống: " .. tostring(reason))
+				task.wait(CONFIG.HopRetryDelay)
+				continue
+			end
+		end
+
+		local minSeen, maxSeen = math.huge, -1
+		for _, c in ipairs(candidates) do
+			if c.Count >= 0 then
+				if c.Count < minSeen then minSeen = c.Count end
+				if c.Count > maxSeen then maxSeen = c.Count end
+			end
+		end
+		if maxSeen >= 0 then
+			AddLog(string.format("Tìm thấy %d server [%s] (%d-%d/%d)", #candidates, source, minSeen, maxSeen, maxPlayers))
+		end
+
+		if CONFIG.PreferLowPlayers then
+			table.sort(candidates, function(a, b)
+				local ca = a.Count >= 0 and a.Count or 999
+				local cb = b.Count >= 0 and b.Count or 999
+				return ca < cb
+			end)
+		else
+			for i = #candidates, 2, -1 do
+				local j = math.random(1, i)
+				candidates[i], candidates[j] = candidates[j], candidates[i]
+			end
+		end
+
+		local consecutive773 = 0
+		for _, target in ipairs(candidates) do
+			if stopRequested then
+				return
+			end
+
+			if not queued then
+				queued = QueueSelfOnTeleport()
+			end
+
+			visited[target.JobId] = os.time()
+			MarkServerVisited(target.JobId)
+
+			local countTxt = target.Count >= 0 and (tostring(target.Count) .. "/" .. maxPlayers) or "?"
+			SetStatus("6/6 Đổi server", string.format("[%s] Nhảy tới %s (%s)...", source, target.JobId:sub(1, 8), countTxt), "info")
+			AddLog(string.format("Hop [%s] %s (%s)", source, target.JobId:sub(1, 8), countTxt))
+
+			-- Giong sv.lua L972: luon uu tien __ServerBrowser:InvokeServer("teleport", jobId)
+			-- ke ca khi danh sach JobId lay tu API (tranh loi 773 do TeleportToPlaceInstance)
+			local usedMethod = "SB-TP"
+			local okTp, tpErr = false, nil
+			if sb then
+				okTp, tpErr = pcall(function()
+					sb:InvokeServer("teleport", target.JobId)
+				end)
+			end
+			if not okTp then
+				usedMethod = "TS-TP"
+				okTp, tpErr = pcall(function()
+					TeleportService:TeleportToPlaceInstance(game.PlaceId, target.JobId, LocalPlayer)
+				end)
+			end
+			if not okTp then
+				AddLog("Lỗi " .. usedMethod .. ": " .. tostring(tpErr):sub(1, 36))
+			end
+
+			local checkEnd = tick() + (okTp and 12 or 3)
+			local failed = not okTp
+			while tick() < checkEnd and not stopRequested do
+				task.wait(0.25)
+				local hasErr, errCode = ClearTeleportErrorIfAny()
+				if hasErr then
+					failed = true
+					queued = false
+					local codeLabel = errCode and ("Error " .. errCode) or "không rõ"
+					AddLog(string.format("Hop lỗi [%s] (%s), chờ 1.5s", usedMethod, codeLabel))
+					if errCode == "773" then
+						consecutive773 += 1
+						if consecutive773 >= 3 then
+							SetStatus("TẠM DỪNG (Lỗi 773)", "3 lần lỗi 773 liên tiếp — dừng tránh spam", "err")
+							AddLog("Dừng sau 3 lần Error 773 (Place " .. tostring(game.PlaceId) .. ")")
+							return
+						end
+					else
+						consecutive773 = 0
+					end
+					task.wait(1.5)
+					break
+				end
+			end
+
+			if not failed and not stopRequested then
+				consecutive773 = 0
+				task.wait(3)
+			end
+		end
+
+		task.wait(CONFIG.HopRetryDelay)
+	end
+end
+
+-- ============================================================================
+-- 10. LUONG CHINH
+-- ============================================================================
+math.randomseed(os.time())
+
+task.spawn(function()
+	while not stopRequested do
+		UpdateUIStats(#GetPhysicalFruitsInBag())
+		task.wait(1)
+	end
+end)
+
+local function Main()
+	local okJoin, errJoin = JoinTeam(CONFIG.Team)
+	if stopRequested then
+		return
+	end
+	if not okJoin then
+		SetStatus("LỖI KHỞI ĐỘNG", "Quá 45s chưa vào được nhân vật/Map", "err")
+		AddLog("Lỗi JoinTeam: " .. tostring(errJoin))
+		SendTelegram("⚠️ Quá 45s chưa tải xong nhân vật/Map sau khi chọn team " .. tostring(CONFIG.Team))
+		return
+	end
+
+	if World3 and CONFIG.UseSea3Portals then
+		CheckSea3PortalUnlock()
+	end
+
+	SetStatus("2/6 Chờ tải map", string.format("Chờ %.1fs để trái rơi hiện ra...", CONFIG.FruitScanWait), "info")
+	task.wait(CONFIG.FruitScanWait)
+	if stopRequested then
+		return
+	end
+
+	CollectAllFruits()
+	if stopRequested then
+		return
+	end
+
+	local status, raidQueue = ProcessBagFruits()
+	if status == "HOLD_RARE" or status == "HOLD_COMBAT" or status == "HOLD_DEAD" or status == "HOLD_ERROR" or status == "HOLD_STORE_UNKNOWN" or status == "STOPPED" then
+		return
+	end
+
+	if status == "NONE" then
+		AddLog("Server không có trái rơi")
+		if CONFIG.NotifyOnNoFruit then
+			SendTelegram(string.format("🔎 Server %s (Sea %d) khong co trai nao.", game.JobId, CURRENT_SEA))
+		end
+	end
+
+	for _ = 1, 5 do
+		if stopRequested or #raidQueue == 0 then
+			break
+		end
+		for _, fruitEntry in ipairs(raidQueue) do
+			local okRaid = RunRaidWithFruit(fruitEntry)
+			if not okRaid then
+				return
+			end
+		end
+		local nextStatus, nextQueue = ProcessBagFruits()
+		if nextStatus == "HOLD_RARE" or nextStatus == "HOLD_COMBAT" or nextStatus == "HOLD_DEAD" or nextStatus == "HOLD_ERROR" or nextStatus == "HOLD_STORE_UNKNOWN" or nextStatus == "STOPPED" then
+			return
+		end
+		raidQueue = nextQueue
+	end
+
+	if #GetPhysicalFruitsInBag() > 0 then
+		SetStatus("TẠM DỪNG", "Vẫn còn trái trong túi, dừng đổi server!", "warn")
+		SendTelegram("⚠️ Van con trai trong tui sau khi Raid, da dung doi server de tranh mat trai!")
+		return
+	end
+
+	HopToNextServer()
+end
+
+local okMain, errMain = pcall(Main)
+if not okMain then
+	StopTween(false)
+	SetStatus("LỖI RUNTIME", tostring(errMain), "err")
+	AddLog("Lỗi: " .. tostring(errMain))
+	SendTelegram("❌ Script gap loi: " .. tostring(errMain))
+end
+
+if stopRequested then
+	StopTween(false)
+	CleanupConnections()
+end
