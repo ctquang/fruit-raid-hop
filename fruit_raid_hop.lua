@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.2"
+local SCRIPT_VERSION = "PC1.3"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -2332,35 +2332,81 @@ local function FetchRobloxPublicServers()
 	return servers, nil
 end
 
-local function ClearTeleportErrorIfAny()
-	local found = false
-	local errCode = nil
-	pcall(function()
-		local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
-		local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
-		local err = overlay and overlay:FindFirstChild("ErrorPrompt")
-		if err and err.Visible then
-			found = true
-			local texts = {}
-			for _, label in ipairs(err:GetDescendants()) do
-				if label:IsA("TextLabel") then
-					table.insert(texts, label.Text)
-				end
-			end
-			local fullText = table.concat(texts, " ")
-			errCode = fullText:match("Error Code:%s*(%d+)") or fullText:match("(%d%d%d)")
-			GuiService:ClearError()
-			-- Doi popup that su dong truoc khi thu server khac (giong sv.lua L1014-L1018)
-			local closeEnd = tick() + 2.5
-			while err.Parent and err.Visible and tick() < closeEnd do
-				task.wait(0.1)
-			end
-		end
-	end)
-	return found, errCode
+-- One outstanding request at a time. Never treat silence as success or failure.
+local function HopCode(message)
+	local s = tostring(message or ""):lower()
+	return s:match("%f[%d](279)%f[%D]") or s:match("%f[%d](773)%f[%D]")
+		or s:match("error code:%s*(%d+)") or (s:find("no response from server", 1, true) and "279")
 end
 
-local function BuildCandidates(servers, visited, maxPlayers)
+local function HopPrompt()
+	local ok, prompt, code = pcall(function()
+		local gui = CoreGui:FindFirstChild("RobloxPromptGui")
+		local overlay = gui and gui:FindFirstChild("promptOverlay")
+		local err = overlay and overlay:FindFirstChild("ErrorPrompt")
+		if not (err and err.Visible) then return end
+		local labels = {}
+		for _, label in ipairs(err:GetDescendants()) do
+			if label:IsA("TextLabel") then table.insert(labels, label.Text) end
+		end
+		return err, HopCode(table.concat(labels, " "))
+	end)
+	if ok then return prompt, code end
+end
+
+local function WatchHop()
+	local watch = {}
+	TrackConn(TeleportService.TeleportInitFailed:Connect(function(player, result, message, placeId, options)
+		local req = watch.active
+		if not req or player ~= LocalPlayer or (placeId and placeId ~= game.PlaceId) then return end
+		local ok, id = pcall(function() return options.ServerInstanceId end)
+		if ok and id and id ~= "" and id ~= req.id then return end
+		req.failed = true
+		req.code = HopCode(message) or req.code
+	end))
+	TrackConn(LocalPlayer.OnTeleport:Connect(function(state, placeId)
+		local req = watch.active
+		if not req or (placeId and placeId ~= game.PlaceId) then return end
+		if state == Enum.TeleportState.Failed then req.failed = true end
+	end))
+	return watch
+end
+
+local function WaitForHop(req, originalJob)
+	local deadline = tick() + 45
+	local failedAt
+	while not stopRequested and game.JobId == originalJob and LocalPlayer.Parent == Players do
+		local prompt, code = HopPrompt()
+		if prompt and not code and not req.failed then
+			return nil, "Roblox hiện thông báo khác. Kiểm tra màn hình."
+		end
+		if code then req.failed, req.code = true, code end
+		if req.failed then
+			-- Give the more detailed failure event time to arrive after OnTeleport.
+			failedAt = failedAt or tick()
+			if req.code or tick() - failedAt >= 1 then
+				if prompt then
+					if not code then return nil, "Kiểm tra thông báo Roblox." end
+					pcall(function() GuiService:ClearError() end)
+					local untilClosed = tick() + 2.5
+					while prompt.Parent and prompt.Visible and tick() < untilClosed and not stopRequested do
+						task.wait(0.1)
+					end
+					if prompt.Parent and prompt.Visible then
+						return nil, "Lỗi " .. code .. " chưa đóng. Bấm Retry trong Roblox."
+					end
+				end
+				return req.code or "FAILED"
+			end
+		elseif tick() >= deadline then
+			return nil, "Chưa có kết quả sau 45s. Không gửi thêm lệnh hop."
+		end
+		task.wait(0.25)
+	end
+	return nil
+end
+
+local function BuildCandidates(servers, visited, maxPlayers, blocked)
 	local preferred = {}
 	local fallback = {}
 	local curJob = tostring(game.JobId)
@@ -2368,6 +2414,7 @@ local function BuildCandidates(servers, visited, maxPlayers)
 	local maxP = tonumber(CONFIG.MaxPlayers) or (maxPlayers - 1)
 	for jobId, info in pairs(servers) do
 		local idStr = tostring(jobId)
+		if blocked[idStr] and blocked[idStr] > tick() then continue end
 		local count = (type(info) == "table" and tonumber(info.Count or info.playing)) or nil
 		local cap = (type(info) == "table" and tonumber(info.Max or info.maxPlayers)) or maxPlayers
 		local hasSlot = (count == nil) or (count < cap)
@@ -2391,6 +2438,9 @@ local function HopToNextServer()
 	local visited = LoadVisitedServers()
 	local maxPlayers = Players.MaxPlayers or 12
 	local queued = false
+	local originalJob = game.JobId
+	local watch, blocked, failures = WatchHop(), {}, 0
+	local useDirect = false
 
 	while not stopRequested do
 		SetStatus("6/6 Đổi server", "Đang lấy danh sách server...", "info")
@@ -2400,15 +2450,10 @@ local function HopToNextServer()
 		end
 
 		local source = "SB"
-		local candidates = BuildCandidates(servers, visited, maxPlayers)
+		local candidates = BuildCandidates(servers, visited, maxPlayers, blocked)
 
 		if #candidates == 0 and next(servers) ~= nil then
-			visited = {}
-			if writefile then
-				EnsureDataFolder()
-				pcall(writefile, VISITED_FILE, "{}")
-			end
-			candidates = BuildCandidates(servers, visited, maxPlayers)
+			candidates = BuildCandidates(servers, {}, maxPlayers, blocked)
 		end
 
 		-- Fallback sang Roblox Public Servers API neu __ServerBrowser tra rong/loi
@@ -2420,14 +2465,9 @@ local function HopToNextServer()
 				return
 			end
 			source = "API"
-			candidates = BuildCandidates(apiServers, visited, maxPlayers)
+			candidates = BuildCandidates(apiServers, visited, maxPlayers, blocked)
 			if #candidates == 0 and next(apiServers) ~= nil then
-				visited = {}
-				if writefile then
-					EnsureDataFolder()
-					pcall(writefile, VISITED_FILE, "{}")
-				end
-				candidates = BuildCandidates(apiServers, visited, maxPlayers)
+				candidates = BuildCandidates(apiServers, {}, maxPlayers, blocked)
 			end
 			if #candidates == 0 then
 				local reason = apiErr or ("API raw=0")
@@ -2462,7 +2502,11 @@ local function HopToNextServer()
 			end
 		end
 
-		local consecutive773 = 0
+		if game.JobId ~= originalJob or LocalPlayer.Parent ~= Players then return end
+		if HopPrompt() then
+			SetStatus("TẠM DỪNG (Hop)", "Kiểm tra thông báo Roblox trước khi hop.", "warn")
+			return
+		end
 		for _, target in ipairs(candidates) do
 			if stopRequested then
 				return
@@ -2486,57 +2530,54 @@ local function HopToNextServer()
 			SetStatus("6/6 Đổi server", string.format("[%s] Nhảy tới %s (%s)...", source, target.JobId:sub(1, 8), countTxt), "info")
 			AddLog(string.format("Hop [%s] %s (%s)", source, target.JobId:sub(1, 8), countTxt))
 
-			-- Giong sv.lua L972: luon uu tien __ServerBrowser:InvokeServer("teleport", jobId)
-			-- ke ca khi danh sach JobId lay tu API (tranh loi 773 do TeleportToPlaceInstance)
-			local usedMethod = "SB-TP"
-			local okTp, tpErr = false, nil
-			if sb then
-				okTp, tpErr = pcall(function()
-					sb:InvokeServer("teleport", target.JobId)
-				end)
-			end
-			if not okTp then
-				usedMethod = "TS-TP"
-				okTp, tpErr = pcall(function()
+			local req = {id = target.JobId}
+			watch.active = req
+			-- A returned call is not confirmation that Roblox has joined the server.
+			task.spawn(function()
+				if stopRequested or watch.active ~= req then return end
+				local ok, err = pcall(function()
+					if sb and not useDirect then
+						return sb:InvokeServer("teleport", target.JobId)
+					end
 					TeleportService:TeleportToPlaceInstance(game.PlaceId, target.JobId, LocalPlayer)
 				end)
-			end
-			if not okTp then
-				AddLog("Lỗi " .. usedMethod .. ": " .. tostring(tpErr):sub(1, 36))
-			end
-
-			local checkEnd = tick() + (okTp and 12 or 3)
-			local failed = not okTp
-			while tick() < checkEnd and not stopRequested do
-				task.wait(0.25)
-				local hasErr, errCode = ClearTeleportErrorIfAny()
-				if hasErr then
-					failed = true
-					queued = false
-					local codeLabel = errCode and ("Error " .. errCode) or "không rõ"
-					AddLog(string.format("Hop lỗi [%s] (%s), chờ 1.5s", usedMethod, codeLabel))
-					if errCode == "773" then
-						consecutive773 += 1
-						if consecutive773 >= 3 then
-							SetStatus("TẠM DỪNG (Lỗi 773)", "3 lần lỗi 773 liên tiếp — dừng tránh spam", "err")
-							AddLog("Dừng sau 3 lần Error 773 (Place " .. tostring(game.PlaceId) .. ")")
-							return
-						end
-					else
-						consecutive773 = 0
-					end
-					task.wait(1.5)
-					break
+				if not ok or err == false then
+					req.failed = true
+					req.code = HopCode(err) or req.code
 				end
+			end)
+			local code, reason = WaitForHop(req, originalJob)
+			watch.active = nil
+			if stopRequested or game.JobId ~= originalJob or LocalPlayer.Parent ~= Players then return end
+			if not code then
+				if reason then
+					SetStatus("TẠM DỪNG (Hop)", reason, "warn")
+					AddLog(reason)
+				end
+				return
 			end
-
-			if not failed and not stopRequested then
-				consecutive773 = 0
-				task.wait(3)
+			-- The reload remains queued until a successful transfer.
+			blocked[target.JobId] = tick() + 180
+			failures += 1
+			useDirect = true
+			local label = code == "FAILED" and "Không kết nối được" or "Lỗi " .. code
+			AddLog(string.format("%s | %s | lần %d/3", label, target.JobId:sub(1,8), failures))
+			if failures >= 3 then
+				SetStatus("TẠM DỪNG (Hop)", label .. " | 3 lần thất bại. Kiểm tra mạng Cloud Phone.", "err")
+				return
 			end
+			local delay = 5 * failures
+			SetStatus("6/6 Đổi server", label .. " | Thử server khác sau " .. delay .. "s", "warn")
+			local retryAt = tick() + delay
+			while tick() < retryAt and not stopRequested do task.wait(0.25) end
+			if stopRequested or game.JobId ~= originalJob or LocalPlayer.Parent ~= Players then return end
+			if HopPrompt() then
+				SetStatus("TẠM DỪNG (Hop)", "Kiểm tra thông báo Roblox trước khi thử lại.", "warn")
+				return
+			end
+			-- Re-fetch rather than trusting stale occupancy data.
+			break
 		end
-
-		task.wait(CONFIG.HopRetryDelay)
 	end
 end
 
