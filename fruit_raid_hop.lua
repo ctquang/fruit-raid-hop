@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.7"
+local SCRIPT_VERSION = "PC1.8"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -2474,6 +2474,38 @@ local function BuildCandidates(servers, visited, maxPlayers, blocked)
 	return fallback
 end
 
+local function ValidJobId(value)
+	if type(value) ~= "string" or #value ~= 36 then return nil end
+	if not value:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then return nil end
+	return value:lower()
+end
+
+-- sv.lua fn3: preserve the reachable format checks only. 91 base64url
+-- characters encode 68 bytes; the last two padding bits must be zero.
+-- The supplied helper has no reachable JobId return for this format.
+local function fn3(value, explicitId, resolver)
+	if type(value) ~= "string" or #value ~= 99 then return nil end
+	if not value:match("^REALKID_[A-Za-z0-9_-]+[AEIMQUYcgkosw048]$") then return nil end
+	local id = ValidJobId(explicitId)
+	if id then return id end
+	-- Optional, local, synchronous provider only. Never load code from feed rows.
+	if type(resolver) == "function" then
+		local ok, result = pcall(resolver, value)
+		if ok then return ValidJobId(result) end
+	end
+	return nil
+end
+
+-- sv.lua fn4, scoped to one response (max 256 rows). false caches a miss.
+local function fn4(cache, value, explicitId, resolver)
+	local cached = cache[value]
+	if cached == nil or (cached == false and ValidJobId(explicitId)) then
+		cached = fn3(value, explicitId, resolver) or false
+		cache[value] = cached
+	end
+	return cached or nil
+end
+
 -- One bounded JSON read per hop session. Never execute content received from the feed.
 local function FetchFruitReports()
 	if not CONFIG.UseFruitFeed then return {} end
@@ -2517,32 +2549,35 @@ local function FetchFruitReports()
 		return fallback("không có danh sách", 60)
 	end
 
-	local reports, count, special = {}, 0, false
+	local reports, count = {}, 0
+	local cache, unresolved = nil, 0
 	now = os.time()
 	for i = 1, math.min(#rows, 256) do
 		local row = rows[i]
 		if type(row) ~= "table" then continue end
 		if row.placeId ~= nil and tonumber(row.placeId) ~= game.PlaceId then continue end
-		local id = row.jobId
-		if type(id) ~= "string" then continue end
-		if id:sub(1, 8) == "REALKID_" then special = true continue end
-		if #id ~= 36 or not id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then continue end
-		id = id:lower()
-		if id == game.JobId:lower() then continue end
 		local stamp = tonumber(row.updated_at)
 		if not stamp then continue end
 		if stamp >= 1e12 then stamp = math.floor(stamp / 1000) end
 		if stamp > now + 5 or now - stamp > CONFIG.FruitReportMaxAge then continue end
+		local value = row.jobId
+		local id = ValidJobId(value)
+		if not id and type(value) == "string" and value:sub(1, 8) == "REALKID_" then
+			cache = cache or {}
+			id = fn4(cache, value, row.serverInstanceId, env.FRHResolveRealKid)
+			if not id then unresolved += 1 end
+		end
+		if not id or id == game.JobId:lower() then continue end
 		local prev = reports[id]
 		if prev and prev.stamp >= stamp then continue end
 		if not prev then count += 1 end
 		reports[id] = {stamp = stamp, Count = tonumber(row.player_count), Max = Players.MaxPlayers}
 	end
 	if count == 0 then
-		if special then return fallback("chỉ có mã riêng hoặc thiếu JobId hợp lệ", 600) end
+		if unresolved > 0 then return fallback("REALKID chưa có JobId hợp lệ", 600) end
 		return fallback("không có tin mới")
 	end
-	AddLog("AllFruits: " .. count .. " báo cáo mới")
+	AddLog("AllFruits: " .. count .. " báo cáo mới" .. (unresolved > 0 and (" | bỏ qua " .. unresolved .. " mã") or ""))
 	return reports
 end
 
