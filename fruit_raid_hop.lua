@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.9"
+local SCRIPT_VERSION = "PC1.10"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -903,7 +903,11 @@ local function IsRaidTimerActive()
 	local ok, visible = pcall(function()
 		return LocalPlayer.PlayerGui.Main.TopHUDList.RaidTimer.Visible
 	end)
-	return ok and visible == true
+	-- sv.lua uses Main.Timer on the older HUD. Prefer the raid-specific timer.
+	if not ok or type(visible) ~= "boolean" then
+		ok, visible = pcall(function() return LocalPlayer.PlayerGui.Main.Timer.Visible end)
+	end
+	return ok and visible == true, ok and type(visible) == "boolean"
 end
 
 -- PC1: opt-in only on fruit and lab travel. No raid or recursive gateway legs.
@@ -912,10 +916,8 @@ local function WarpAllowed()
 	if not CONFIG.UsePortalC or not (World2 or World3) or stopRequested or inRaidActive or isHovering then
 		return false
 	end
-	local ok, visible = pcall(function()
-		return LocalPlayer.PlayerGui.Main.TopHUDList.RaidTimer.Visible
-	end)
-	return ok and visible == false
+	local active, known = IsRaidTimerActive()
+	return known and not active
 end
 
 local function WarpKey(name)
@@ -1789,7 +1791,7 @@ local function RaidMarker(index, origin, limit)
 	if not locations then return nil end
 	local nearest
 	for _, part in ipairs(locations:GetChildren()) do
-		if part.Name == "Island " .. index and part:IsA("BasePart") then
+		if part:IsA("BasePart") and tonumber(part.Name:match("^%s*Island%s+(%d+)") or "") == index then
 			local dist = (part.Position - origin).Magnitude
 			if dist <= limit then
 				limit, nearest = dist, part.Position
@@ -1843,7 +1845,8 @@ local function FightRaid(chipName, spawnPos, resume)
 	local deadline = tick() + 900
 	local index, center = 1, nil
 	local nextCheck = 0
-	local timerLost, emptySince, missingSince
+	local timerLost, emptySince, missingSince, characterLost
+	local nextWaitLog, reachedFinal, closeRange = 0, false, false
 	local focus, lastHp, progressAt
 	local skip, skipUntil = nil, 0
 	local recovering = false
@@ -1873,11 +1876,22 @@ local function FightRaid(chipName, spawnPos, resume)
 		task.wait(0.12)
 		if stopRequested then break end
 		local alive, _, hrp, hum = IsCharacterAlive()
-		if not alive then return false, "RAID_DEAD" end
-		if not IsRaidTimerActive() then
+		if not alive then
+			StopTween(false)
+			if hum and hum.Health <= 0 then return false, "RAID_DEAD" end
+			characterLost = characterLost or tick()
+			if tick() - characterLost >= 6 then return false, "RAID_CHARACTER_MISSING" end
+			SetStatus(step, "Chờ tải nhân vật sau dịch chuyển", "warn")
+			continue
+		end
+		characterLost = nil
+		if index == 5 and center and (hrp.Position - center).Magnitude <= 360 then reachedFinal = true end
+		local active, timerKnown = IsRaidTimerActive()
+		if not active then
+			if not timerLost then StopTween(false) end
 			timerLost = timerLost or tick()
 			if tick() - timerLost >= 8 then
-				if index == 5 and center and (hrp.Position - center).Magnitude <= 550 then
+				if reachedFinal and timerKnown then
 					return true
 				end
 				return false, "RAID_TIMER_LOST"
@@ -1951,6 +1965,10 @@ local function FightRaid(chipName, spawnPos, resume)
 					continue
 				end
 			end
+			if emptySince and tick() - emptySince >= 10 and tick() >= nextWaitLog then
+				nextWaitLog = tick() + 20
+				AddLog(tag .. " | Không thấy NPC gần đảo, đang chờ mốc tiếp theo")
+			end
 			SetStatus(step, tag .. " | Chờ NPC hoặc đảo kế tiếp", "info")
 			if (hrp.Position - rest).Magnitude > 80 then
 				fly(rest, tag .. " | Về tâm đảo")
@@ -1962,7 +1980,10 @@ local function FightRaid(chipName, spawnPos, resume)
 
 		emptySince = nil
 		local start = root.Position
-		local dest = start + Vector3.new(0, math.clamp(CONFIG.FarmHeight, 10, 60), 4)
+		if focus ~= mob then closeRange = false end
+		local height = math.clamp(CONFIG.FarmHeight, 10, 60)
+		if CONFIG.WeaponType == "Blox Fruit" or closeRange then height = 10 end
+		local dest = start + Vector3.new(0, height, 4)
 		if (hrp.Position - dest).Magnitude > 80 then
 			focus = nil
 			fly(dest, tag .. " | Tới NPC", function()
@@ -1977,6 +1998,10 @@ local function FightRaid(chipName, spawnPos, resume)
 			focus, progressAt = mob, tick()
 		end
 		lastHp = targetHum.Health
+		if not closeRange and height > 10 and tick() - progressAt >= 2 and hum.Health >= hum.MaxHealth * 0.65 then
+			closeRange = true
+			AddLog(tag .. " | HP chưa giảm, thử tầm gần")
+		end
 		if tick() - progressAt >= 5 then
 			AddLog("HP NPC không giảm trong 5s: " .. mob.Name .. " | " .. CONFIG.WeaponType)
 			skip, skipUntil, focus = mob, tick() + 3, nil
@@ -1988,7 +2013,11 @@ local function FightRaid(chipName, spawnPos, resume)
 			nextAttack = tick() + 0.2
 			local tool = EquipByToolTip(CONFIG.WeaponType)
 			if tool and tool.Enabled and tool.Parent == LocalPlayer.Character then
-				local ok = pcall(function() tool:Activate() end)
+				local ok = pcall(function()
+					tool:Activate()
+					task.wait(0.05)
+					tool:Deactivate()
+				end)
 				if not ok then SetStatus(step, tag .. " | Không kích hoạt được vũ khí", "warn") end
 			elseif not tool then
 				SetStatus(step, tag .. " | Thiếu vũ khí: " .. CONFIG.WeaponType, "warn")
@@ -2007,6 +2036,50 @@ local function HasAnyProtectedRareFruitInBag()
 		end
 	end
 	return false
+end
+
+-- Stay on the summon pad. Do not chase the physical button after the raid starts.
+local function WaitForRaidStart(entryCF, chipName)
+	local deadline, nextPress = tick() + 45, 0
+	local presses, reason = 0, "Chờ phòng RaidSummon2"
+	local previous
+	while not stopRequested and tick() < deadline do
+		if IsRaidTimerActive() then return true end
+		local alive, _, hrp = IsCharacterAlive()
+		local distance = alive and (hrp.Position - entryCF.Position).Magnitude or math.huge
+		if not alive then
+			reason = "Chờ nhân vật"
+		elseif (presses > 0 and distance > 2000) or not HasChip() then
+			reason = "Đang chờ chuyển vào Raid và tải đồng hồ"
+		elseif distance > 10 then
+			reason = "Về đúng vị trí triệu hồi"
+			MoveToCFrame(entryCF, 8, math.min(12, deadline - tick()), function()
+				return IsRaidTimerActive() or not HasChip()
+			end, nil, false)
+		elseif type(fireclickdetector) ~= "function" then
+			reason = "Hãy bấm nút bắt đầu Raid bằng tay"
+		elseif tick() >= nextPress then
+			local _, model = GetRaidLabAndModel()
+			local btn = model and model:FindFirstChild("Button")
+			local main = btn and btn:FindFirstChild("Main")
+			local cd = main and main:FindFirstChildOfClass("ClickDetector")
+			if cd then
+				presses += 1
+				nextPress = tick() + 15
+				local ok = pcall(fireclickdetector, cd)
+				reason = (ok and "Chờ Raid " .. chipName or "Không bấm được nút Raid") .. " | lần " .. presses
+			else
+				reason = "Chờ tải nút RaidSummon2"
+			end
+		end
+		if reason ~= previous then
+			SetStatus("5/6 Bắt đầu Raid", reason, "info")
+			AddLog(reason)
+			previous = reason
+		end
+		task.wait(0.25)
+	end
+	return false, stopRequested and "STOPPED" or reason
 end
 
 local function RunRaidWithFruit(fruitEntry)
@@ -2042,7 +2115,7 @@ local function RunRaidWithFruit(fruitEntry)
 		return false, "PROTECTED_FRUIT_IN_BAG"
 	end
 
-	local entryCF, raidModel = GetRaidLabAndModel()
+	local entryCF = GetRaidLabAndModel()
 	if not entryCF then
 		return false, "NO_LAB"
 	end
@@ -2058,9 +2131,11 @@ local function RunRaidWithFruit(fruitEntry)
 
 	-- 1. Neu chua co chip thi mua bang trai trung
 	if not HasChip() then
-		MoveToCFrame(entryCF, 15, 90, nil, { step = "5/6 Mua chip Raid", label = "Bay tới phòng Raid" }, true, true)
-		if stopRequested then
-			return false, "STOPPED"
+		local reached = MoveToCFrame(entryCF, 8, 90, IsRaidTimerActive, { step = "5/6 Mua chip Raid", label = "Bay tới phòng Raid" }, true, true)
+		if stopRequested then return false, "STOPPED" end
+		if not reached then
+			SetStatus("TẠM DỪNG (Raid)", "Chưa tới phòng Raid, chưa đổi trái", "warn")
+			return false, "LAB_UNREACHABLE"
 		end
 		local tryBuy = 0
 		while not HasChip() and tryBuy < 5 and not stopRequested do
@@ -2089,40 +2164,16 @@ local function RunRaidWithFruit(fruitEntry)
 		return false, "BUY_CHIP_FAILED"
 	end
 
-	if type(fireclickdetector) ~= "function" then
-		SetStatus("TẠM DỪNG (Raid)", "Executor thiếu fireclickdetector", "err")
-		AddLog("Thiếu fireclickdetector — hãy bấm nút bắt đầu Raid tay")
-		SendTelegram("⚠️ Đã có chip nhưng executor không hỗ trợ fireclickdetector để bấm nút bắt đầu Raid!")
-		return false, "NO_FIRECLICKDETECTOR"
-	end
-
-	-- 2. Di toi dung nut ClickDetector & bam bat dau
-	MoveToCFrame(entryCF, 10, 60, nil, { step = "5/6 Vào Raid", label = "Bay vào phòng Summon" }, true, true)
-	EquipByName("Special Microchip")
-	task.wait(0.3)
-
-	local startDeadline = tick() + 25
-	while not IsRaidTimerActive() and tick() < startDeadline and not stopRequested do
-		local _, curModel = GetRaidLabAndModel()
-		raidModel = curModel or raidModel
-		local btn = raidModel and raidModel:FindFirstChild("Button")
-		local main = btn and btn:FindFirstChild("Main")
-		local cd = main and main:FindFirstChildOfClass("ClickDetector")
-		if main and cd then
-			local alive, _, hrp = IsCharacterAlive()
-			if alive and (hrp.Position - main.Position).Magnitude > 14 then
-				MoveToCFrame(main.CFrame * CFrame.new(0, 3, 0), 8, 20)
-			end
-			EquipByName("Special Microchip")
-			pcall(fireclickdetector, cd)
-		end
-		SetStatus("5/6 Bắt đầu Raid", "Đang bấm nút kích hoạt Raid " .. chipName .. "...", "info")
-		task.wait(1.5)
-	end
-
+	-- Approach the lab before summoning. Once on the pad, no more portal travel.
 	if not IsRaidTimerActive() then
-		SetStatus("TẠM DỪNG (Raid)", "Không bật được RaidTimer sau 25s", "err")
-		SendTelegram("⚠️ Da co chip nhung khong bam bat dau Raid duoc (hoac chua thay RaidTimer). Tam dung!")
+		MoveToCFrame(entryCF, 8, 60, IsRaidTimerActive, { step = "5/6 Vào Raid", label = "Bay vào phòng Summon" }, true, true)
+	end
+	local started, startReason = WaitForRaidStart(entryCF, chipName)
+	if not started then
+		if stopRequested then return false, "STOPPED" end
+		SetStatus("TẠM DỪNG (Raid)", startReason, "err")
+		AddLog("Raid chưa bắt đầu: " .. startReason)
+		SendTelegram("Raid chưa bắt đầu: " .. startReason)
 		return false, "START_RAID_FAILED"
 	end
 
@@ -2131,7 +2182,7 @@ local function RunRaidWithFruit(fruitEntry)
 	local _, _, raidRoot = IsCharacterAlive()
 	local spawnPos = raidRoot and (raidRoot.Position - entryCF.Position).Magnitude > 2000 and raidRoot.Position or nil
 	AddLog("Bắt đầu Raid " .. chipName .. " (" .. fruitEntry.Name .. ")")
-	SendTelegram(string.format("⚔️ Da bat dau Raid [%s] bang trai trung: %s", chipName, fruitEntry.Name))
+	task.spawn(SendTelegram, string.format("⚔️ Da bat dau Raid [%s] bang trai trung: %s", chipName, fruitEntry.Name))
 
 	-- 3. Danh qua 5 dao cho toi khi het Raid
 	local ok, finished, reason = pcall(FightRaid, chipName, spawnPos)
@@ -2831,7 +2882,7 @@ local function Main()
 	if IsRaidTimerActive() then
 		inRaidActive = true
 		StopTween(false)
-		AddLog("PC1: tiếp tục Raid đang chạy, khóa Portal C")
+		AddLog(SCRIPT_VERSION .. ": tiếp tục Raid đang chạy, khóa Portal C")
 		local ok, finished, reason = pcall(FightRaid, "Tiếp tục", nil, true)
 		inRaidActive = false
 		StopTween(false)
