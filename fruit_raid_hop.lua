@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.6"
+local SCRIPT_VERSION = "PC1.7"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -26,6 +26,8 @@ local CONFIG = {
 	WeaponType          = "Melee",               -- "Melee", "Sword", "Blox Fruit", "Gun"
 	FarmHeight          = 25,                    -- Do cao bay tren dau quai khi danh Raid
 
+	UseFruitFeed        = true,                  -- Uu tien bao cao AllFruits; false = hop nhu PC1.6
+	FruitReportMaxAge   = 90,                    -- Bo qua tin cu hon 90 giay
 	PreferLowPlayers    = false,                 -- false = hop ngau nhien (uu tien MinPlayers..MaxPlayers), true = uu tien it nguoi
 	MinPlayers          = 2,                     -- Bo qua server qua vang (1/12) khi con server khac
 	MaxPlayers          = 10,                    -- Bo qua server gan day (11/12) khi con server khac
@@ -2163,7 +2165,7 @@ local function QueueSelfOnTeleport()
 	end
 
 	local payload = string.format([==[
-local path, url, marker, cfg = %q, %q, %q, %s
+local path, url, marker, cfg, retry = %q, %q, %q, %s, %d
 local env = (type(getgenv) == "function" and getgenv()) or _G
 local function reload()
 	local deadline = os.clock() + 60
@@ -2190,11 +2192,12 @@ local function reload()
 	end
 	if not run then return warn("[FRH] Reload failed: check workspace or GitHub version") end
 	if cfg then env.FRUIT_CFG = cfg end
+	if retry > 0 then env.FRHFeedRetryAfter = retry end
 	run()
 end
 local ok, err = pcall(reload)
 if not ok then warn("[FRH] Reload: " .. tostring(err)) end
-]==], source or "", url, marker, SerializeFruitCfg() or "nil")
+]==], source or "", url, marker, SerializeFruitCfg() or "nil", tonumber(env.FRHFeedRetryAfter) or 0)
 	if not loadstring(payload) then return false, "Không biên dịch được lệnh tự chạy." end
 	local ok, result = pcall(qot, payload)
 	if not ok or result == false then return false, "Executor từ chối lệnh tự chạy." end
@@ -2202,7 +2205,7 @@ if not ok then warn("[FRH] Reload: " .. tostring(err)) end
 	return true
 end
 
-local function FetchServerList()
+local function FetchServerList(visited, blocked, maxPlayers)
 	local sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
 	local servers = {}
 	local diag = { ok = 0, fail = 0, raw = 0, sampleErr = nil, sampleType = nil }
@@ -2211,37 +2214,55 @@ local function FetchServerList()
 		return nil, servers, diag
 	end
 
-	local done = 0
-	local totalPages = 20
-
-	for page = 1, totalPages do
-		task.delay(page / 40, function()
-			local ok, res = pcall(function()
-				return sb:InvokeServer(page)
-			end)
-			if ok then
-				diag.ok += 1
-				if type(res) == "table" then
-					for jobId, info in pairs(res) do
-						diag.raw += 1
-						servers[tostring(jobId)] = type(info) == "table" and info or {}
+	local waitDeadline = tick() + 12
+	local function batch(first, last)
+		local done = 0
+		for page = first, last do
+			task.delay((page - first + 1) / 40, function()
+				if stopRequested or tick() >= waitDeadline then return end
+				local ok, res = pcall(function()
+					return sb:InvokeServer(page)
+				end)
+				if stopRequested or tick() >= waitDeadline then return end
+				if ok then
+					diag.ok += 1
+					if type(res) == "table" then
+						for jobId, info in pairs(res) do
+							diag.raw += 1
+							servers[tostring(jobId)] = type(info) == "table" and info or {}
+						end
+					elseif diag.sampleType == nil then
+						diag.sampleType = type(res) .. ":" .. tostring(res):sub(1, 30)
 					end
-				elseif diag.sampleType == nil then
-					diag.sampleType = type(res) .. ":" .. tostring(res):sub(1, 30)
+				else
+					diag.fail += 1
+					if diag.sampleErr == nil then
+						diag.sampleErr = tostring(res):sub(1, 45)
+					end
 				end
-			else
-				diag.fail += 1
-				if diag.sampleErr == nil then
-					diag.sampleErr = tostring(res):sub(1, 45)
-				end
-			end
-			done += 1
-		end)
+				done += 1
+			end)
+		end
+		while done < last - first + 1 and tick() < waitDeadline and not stopRequested do
+			task.wait(0.1)
+		end
 	end
 
-	local waitDeadline = tick() + 12
-	while done < totalPages and tick() < waitDeadline and not stopRequested do
-		task.wait(0.1)
+	if CONFIG.UseFruitFeed then
+		batch(1, 4)
+		local enough = false
+		for id, info in pairs(servers) do
+			local n = tonumber(info.Count or info.playing)
+			local cap = tonumber(info.Max or info.maxPlayers) or maxPlayers
+			if id ~= "" and id ~= game.JobId and not visited[id] and (blocked[id] or 0) <= tick()
+				and n and n >= CONFIG.MinPlayers and n <= CONFIG.MaxPlayers and n < cap then
+				enough = true
+				break
+			end
+		end
+		if not enough and not stopRequested and tick() < waitDeadline then batch(5, 20) end
+	else
+		batch(1, 20)
 	end
 
 	return sb, servers, diag
@@ -2453,6 +2474,90 @@ local function BuildCandidates(servers, visited, maxPlayers, blocked)
 	return fallback
 end
 
+-- One bounded JSON read per hop session. Never execute content received from the feed.
+local function FetchFruitReports()
+	if not CONFIG.UseFruitFeed then return {} end
+	local now = os.time()
+	local retry = tonumber(env.FRHFeedRetryAfter) or 0
+	if retry > now then
+		AddLog("AllFruits: tạm nghỉ " .. math.ceil(retry - now) .. "s | hop thường")
+		return {}
+	end
+	local function fallback(reason, seconds)
+		if seconds then env.FRHFeedRetryAfter = os.time() + seconds end
+		AddLog("AllFruits: " .. reason .. " | hop thường")
+		return {}
+	end
+	local url = "https://realkidapi.online/api.php?placeId=" .. tostring(game.PlaceId) .. "&target=AllFruits"
+	SetStatus("6/6 Tìm server", "Kiểm tra báo cáo AllFruits...", "info")
+	local done, reply = false, nil
+	task.spawn(function()
+		local ok, result = pcall(function()
+			if httpRequest then return httpRequest({Url = url, Method = "GET"}) end
+			return game:HttpGet(url)
+		end)
+		if ok then reply = result end
+		done = true
+	end)
+	local deadline = tick() + 2
+	while not done and not stopRequested and tick() < deadline do task.wait(0.05) end
+	if stopRequested then return {} end
+	if not done then return fallback("quá 2s", 60) end
+	local body = reply
+	if type(reply) == "table" then
+		local status = tonumber(reply.StatusCode or reply.Status)
+		if status and status ~= 200 then
+			return fallback("HTTP " .. status, (status == 403 or status == 429) and 600 or 60)
+		end
+		body = reply.Body
+	end
+	if type(body) ~= "string" or #body > 262144 then return fallback("phản hồi lỗi", 60) end
+	local ok, rows = pcall(function() return HttpService:JSONDecode(body) end)
+	if not ok or type(rows) ~= "table" or rows.error or rows.status == 403 then
+		return fallback("không có danh sách", 60)
+	end
+
+	local reports, count, special = {}, 0, false
+	now = os.time()
+	for i = 1, math.min(#rows, 256) do
+		local row = rows[i]
+		if type(row) ~= "table" then continue end
+		if row.placeId ~= nil and tonumber(row.placeId) ~= game.PlaceId then continue end
+		local id = row.jobId
+		if type(id) ~= "string" then continue end
+		if id:sub(1, 8) == "REALKID_" then special = true continue end
+		if #id ~= 36 or not id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then continue end
+		id = id:lower()
+		if id == game.JobId:lower() then continue end
+		local stamp = tonumber(row.updated_at)
+		if not stamp then continue end
+		if stamp >= 1e12 then stamp = math.floor(stamp / 1000) end
+		if stamp > now + 5 or now - stamp > CONFIG.FruitReportMaxAge then continue end
+		local prev = reports[id]
+		if prev and prev.stamp >= stamp then continue end
+		if not prev then count += 1 end
+		reports[id] = {stamp = stamp, Count = tonumber(row.player_count), Max = Players.MaxPlayers}
+	end
+	if count == 0 then
+		if special then return fallback("chỉ có mã riêng hoặc thiếu JobId hợp lệ", 600) end
+		return fallback("không có tin mới")
+	end
+	AddLog("AllFruits: " .. count .. " báo cáo mới")
+	return reports
+end
+
+local function FruitCandidates(reports, visited, blocked, maxPlayers)
+	local now = os.time()
+	for id, info in pairs(reports) do
+		if now - info.stamp > CONFIG.FruitReportMaxAge then reports[id] = nil end
+	end
+	local choices = BuildCandidates(reports, visited, maxPlayers, blocked)
+	table.sort(choices, function(a, b)
+		return reports[a.JobId].stamp > reports[b.JobId].stamp
+	end)
+	return choices
+end
+
 local function HopToNextServer()
 	MarkServerVisited(game.JobId)
 	local visited = LoadVisitedServers()
@@ -2461,40 +2566,53 @@ local function HopToNextServer()
 	local originalJob = game.JobId
 	local watch, blocked, failures = WatchHop(), {}, 0
 	local useDirect = false
+	local reports = FetchFruitReports()
 
 	while not stopRequested do
-		SetStatus("6/6 Đổi server", "Đang lấy danh sách server...", "info")
-		local sb, servers, diag = FetchServerList()
-		if stopRequested then
-			return
-		end
-
-		local source = "SB"
-		local candidates = BuildCandidates(servers, visited, maxPlayers, blocked)
-
-		if #candidates == 0 and next(servers) ~= nil then
-			candidates = BuildCandidates(servers, {}, maxPlayers, blocked)
-		end
-
-		-- Fallback sang Roblox Public Servers API neu __ServerBrowser tra rong/loi
-		if #candidates == 0 then
-			local detail = diag.sampleErr or diag.sampleType or ("ok=" .. diag.ok .. ",raw=" .. diag.raw)
-			AddLog("SB trống (" .. tostring(detail) .. "), thử API Roblox")
-			local apiServers, apiErr = FetchRobloxPublicServers()
+		local sb
+		local source = "AllFruits"
+		local candidates = FruitCandidates(reports, visited, blocked, maxPlayers)
+		if #candidates > 0 then
+			sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+		else
+			if next(reports) then
+				AddLog("AllFruits: không còn server phù hợp | hop thường")
+				reports = {}
+			end
+			SetStatus("6/6 Đổi server", "Đang lấy danh sách server...", "info")
+			local servers, diag
+			sb, servers, diag = FetchServerList(visited, blocked, maxPlayers)
 			if stopRequested then
 				return
 			end
-			source = "API"
-			candidates = BuildCandidates(apiServers, visited, maxPlayers, blocked)
-			if #candidates == 0 and next(apiServers) ~= nil then
-				candidates = BuildCandidates(apiServers, {}, maxPlayers, blocked)
+
+			source = "SB"
+			candidates = BuildCandidates(servers, visited, maxPlayers, blocked)
+
+			if #candidates == 0 and next(servers) ~= nil then
+				candidates = BuildCandidates(servers, {}, maxPlayers, blocked)
 			end
+
+			-- Fallback sang Roblox Public Servers API neu __ServerBrowser tra rong/loi
 			if #candidates == 0 then
-				local reason = apiErr or ("API raw=0")
-				SetStatus("6/6 Đổi server", "Không lấy được server (" .. tostring(reason) .. ")", "warn")
-				AddLog("API Roblox trống: " .. tostring(reason))
-				task.wait(CONFIG.HopRetryDelay)
-				continue
+				local detail = diag.sampleErr or diag.sampleType or ("ok=" .. diag.ok .. ",raw=" .. diag.raw)
+				AddLog("SB trống (" .. tostring(detail) .. "), thử API Roblox")
+				local apiServers, apiErr = FetchRobloxPublicServers()
+				if stopRequested then
+					return
+				end
+				source = "API"
+				candidates = BuildCandidates(apiServers, visited, maxPlayers, blocked)
+				if #candidates == 0 and next(apiServers) ~= nil then
+					candidates = BuildCandidates(apiServers, {}, maxPlayers, blocked)
+				end
+				if #candidates == 0 then
+					local reason = apiErr or ("API raw=0")
+					SetStatus("6/6 Đổi server", "Không lấy được server (" .. tostring(reason) .. ")", "warn")
+					AddLog("API Roblox trống: " .. tostring(reason))
+					task.wait(CONFIG.HopRetryDelay)
+					continue
+				end
 			end
 		end
 
@@ -2509,7 +2627,9 @@ local function HopToNextServer()
 			AddLog(string.format("Tìm thấy %d server [%s] (%d-%d/%d)", #candidates, source, minSeen, maxSeen, maxPlayers))
 		end
 
-		if CONFIG.PreferLowPlayers then
+		if source == "AllFruits" then
+			AddLog("Ưu tiên tin mới nhất: " .. math.max(0, os.time() - reports[candidates[1].JobId].stamp) .. "s trước")
+		elseif CONFIG.PreferLowPlayers then
 			table.sort(candidates, function(a, b)
 				local ca = a.Count >= 0 and a.Count or 999
 				local cb = b.Count >= 0 and b.Count or 999
