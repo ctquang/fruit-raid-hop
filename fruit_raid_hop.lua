@@ -11,12 +11,11 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.3"
+local SCRIPT_VERSION = "PC1.4"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
 
-	Team                = "Marines",             -- "Marines" (Hai Quan) hoac "Pirates"
 	TweenSpeed          = 190,                   -- Toc do bay mac dinh tu sv.lua (kep trong 150..200)
 	UsePortalC          = true,  -- Chi nhat trai / den phong truoc Raid
 	PortalMinDistance   = 1500,
@@ -535,30 +534,116 @@ local function GetStartupWaitReason()
 	return nil
 end
 
-local function JoinTeam(teamName)
-	SetStatus("1/6 Chọn phe", "Đang vào phe " .. tostring(teamName) .. "...", "info")
-	AddLog("Đang chọn phe " .. tostring(teamName))
+-- Use the visible picker rather than fixed coordinates or a saved team preference.
+local function PickerAction(text)
+	local key = text:gsub("<.->", ""):lower():gsub("[%s_%-]+", "")
+	key = key:gsub("Ế","ế"):gsub("Ộ","ộ"):gsub("Đ","đ"):gsub("Ả","ả"):gsub("Â","â")
+	if key == "fastmode" or key == "fastmodebutton" or key == "chếđộnhanh" then return "fast" end
+	if key == "marines" or key == "marine" or key == "marinesbutton" or key == "hảiquân" then return "navy" end
+end
 
+local function PickerVisible(obj, gui)
+	while obj and obj ~= gui do
+		if obj:IsA("GuiObject") and not obj.Visible then return false end
+		if obj:IsA("ScreenGui") and not obj.Enabled then return false end
+		obj = obj.Parent
+	end
+	return obj == gui
+end
+
+local function PickerButtons(gui)
+	local result = {}
+	for _, item in ipairs(gui:GetDescendants()) do
+		local action = PickerAction(item.Name)
+		if item:IsA("TextButton") or item:IsA("TextLabel") then
+			action = PickerAction(item.ContentText) or PickerAction(item.Text) or action
+		end
+		if not action or not PickerVisible(item, gui) then continue end
+		local button = item:IsA("GuiButton") and item or item:FindFirstAncestorWhichIsA("GuiButton")
+		if not button then button = item:FindFirstChildWhichIsA("GuiButton", true) end
+		if button and button.Active and PickerVisible(button, gui) and button.AbsoluteSize.X > 0 and button.AbsoluteSize.Y > 0 then
+			result[action] = button
+		end
+		if result.fast and result.navy then break end
+	end
+	return result
+end
+
+local function PressPicker(gui, button)
+	local confirmed = false
+	local function confirm() confirmed = true end
+	local activated = button.Activated:Connect(confirm)
+	local clicked = button.MouseButton1Click:Connect(confirm)
+	local panel = UI.Frame
+	local wasVisible = panel and panel.Visible
+	if wasVisible then panel.Visible = false end
+	local ok, sent = pcall(function()
+		task.wait()
+		if stopRequested or not PickerVisible(button, gui) then return false end
+		local center = button.AbsolutePosition + button.AbsoluteSize * 0.5
+		local top = gui:GetGuiObjectsAtPosition(center.X, center.Y)[1]
+		if not top or (top ~= button and not top:IsDescendantOf(button)) then return false end
+		local inset = GuiService:GetGuiInset()
+		local pos = center + inset
+		local input = game:GetService("VirtualInputManager")
+		input:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0)
+		task.wait(0.07)
+		input:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0)
+		local limit = tick() + 1
+		while not confirmed and not stopRequested and tick() < limit do task.wait(0.05) end
+		return true
+	end)
+	activated:Disconnect()
+	clicked:Disconnect()
+	if wasVisible and panel.Parent then panel.Visible = true end
+	return ok and sent and confirmed
+end
+
+local function JoinTeam()
 	local deadline = tick() + 45
-	while not LocalPlayer.Character and tick() < deadline and not stopRequested do
-		pcall(function()
-			CommF_:InvokeServer("SetTeam", teamName or "Marines")
-		end)
-		task.wait(1)
-	end
-
-	if LocalPlayer.Character and not stopRequested then
-		SetStatus("1/6 Chờ tải game", "Đang kiểm tra nhân vật, Data và Map...", "info")
-	end
-
+	local fastDone, navySent = false, false
+	local reason = "Đang chờ màn hình chọn phe."
+	SetStatus("1/6 Chế Độ Nhanh", reason, "info")
 	while tick() < deadline and not stopRequested do
-		if not GetStartupWaitReason() then
-			AddLog("Nhân vật, Data và Map đã xuất hiện")
-			return true
+		local team = LocalPlayer.Team
+		if team and PickerAction(team.Name) == "navy" then
+			reason = GetStartupWaitReason()
+			if not reason then
+				AddLog("Đã vào Hải Quân, nhân vật và bản đồ sẵn sàng")
+				return true
+			end
+			SetStatus("1/6 Hải Quân", reason, "info")
+		elseif navySent then
+			reason = "Chờ game xác nhận phe Hải Quân."
+		else
+			local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+			local buttons = gui and PickerButtons(gui) or {}
+			if buttons.navy and not fastDone then
+				reason = "Chờ nút Chế Độ Nhanh trước khi chọn Hải Quân."
+				if buttons.fast then
+					SetStatus("1/6 Chế Độ Nhanh", "Đang bật Chế Độ Nhanh...", "info")
+					if not PressPicker(gui, buttons.fast) then
+						return false, "Chưa xác nhận nút Chế Độ Nhanh. Không tự chọn phe."
+					end
+					fastDone = true
+					AddLog("Đã bấm Chế Độ Nhanh")
+					task.wait(0.5)
+				end
+			elseif fastDone and buttons.navy then
+				SetStatus("1/6 Hải Quân", "Đang chọn Hải Quân...", "info")
+				if not PressPicker(gui, buttons.navy) then
+					return false, "Không bấm được Hải Quân. Kiểm tra màn hình chọn phe."
+				end
+				navySent = true
+				AddLog("Đã bấm Hải Quân")
+			elseif team then
+				reason = "Không ở phe Hải Quân. Hãy vào lại màn hình chọn phe."
+				SetStatus("1/6 Chọn phe", reason, "warn")
+			end
 		end
 		task.wait(0.25)
 	end
-	return false, GetStartupWaitReason() or "Game sẵn sàng sau thời hạn khởi động."
+	return false, reason
 end
 
 TrackConn(LocalPlayer.Idled:Connect(function()
@@ -2094,7 +2179,7 @@ local function SerializeFruitCfg()
 	end
 	local parts = {}
 	for k, v in pairs(env.FRUIT_CFG) do
-		if type(k) == "string" and k:match("^[A-Za-z_][A-Za-z0-9_]*$") then
+		if k ~= "Team" and type(k) == "string" and k:match("^[A-Za-z_][A-Za-z0-9_]*$") then
 			local tv = type(v)
 			if tv == "string" then
 				table.insert(parts, string.format("%s=%q", k, v))
@@ -2594,12 +2679,12 @@ task.spawn(function()
 end)
 
 local function Main()
-	local okJoin, errJoin = JoinTeam(CONFIG.Team)
+	local okJoin, errJoin = JoinTeam()
 	if stopRequested then
 		return
 	end
 	if not okJoin then
-		local detail = "Hết thời gian khởi động. " .. errJoin
+		local detail = "Chưa vào game: " .. errJoin
 		SetStatus("LỖI KHỞI ĐỘNG", detail, "err")
 		AddLog(detail)
 		SendTelegram("⚠️ " .. detail)
