@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.8"
+local SCRIPT_VERSION = "PC1.9"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -919,7 +919,7 @@ local function WarpAllowed()
 end
 
 local function WarpKey(name)
-	return (name:lower():gsub("<.->", ""):gsub("[^a-z0-9]", ""))
+	return (name:lower():gsub("<.->", ""):gsub("[%s%p]", ""))
 end
 
 -- Approximate island centers from sv.lua, used for scoring only, never as a teleport.
@@ -930,9 +930,9 @@ local function WarpMap()
 		for _, name in ipairs({...}) do map[WarpKey(name)] = point end
 	end
 	if World2 then
-		add(-6556,310,-4749,"Hot and Cold","Cold","Docks 4","Laboratory")
-		add(-5478,16,-5247,"Lava","Magma Side")
-		add(-2372,73,-3166,"Green Zone","Docks 3")
+		add(-6556,310,-4749,"Hot and Cold","Cold","Docks 4","Laboratory","Bến Tàu 4","Nóng và Lạnh","Phòng Thí Nghiệm")
+		add(-5478,16,-5247,"Lava","Magma Side","Dung Nham")
+		add(-2372,73,-3166,"Green Zone","Docks 3","Vùng Xanh","Bến Tàu 3")
 		add(-385,73,297,"Cafe","Kingdom of Rose")
 		add(430,210,-432,"Factory")
 		add(-1837,45,1360,"Colosseum")
@@ -943,7 +943,7 @@ local function WarpMap()
 		add(4749,8,2850,"Usoapp Island","Usoap")
 		add(902,125,33072,"Haunted Ship","Cursed Ship")
 	else
-		add(-5017,315,-2823,"Sea Castle","Castle on the Sea","Castle")
+		add(-5017,315,-2823,"Sea Castle","Castle on the Sea","Castle","Lâu Đài Trên Biển","Lâu Đài Biển")
 		add(-287,30,5388,"Port Town","Port")
 		add(5245,602,251,"Hydra","Hydra Island","Hydra Town")
 		add(2443,36,-6573,"Great Tree")
@@ -974,19 +974,29 @@ local function WarpButtons(gui, map)
 		if not (item:IsA("GuiButton") or item:IsA("TextLabel")) then continue end
 		local point = map[WarpKey(item.Name)]
 		if item:IsA("TextButton") or item:IsA("TextLabel") then
-			point = map[WarpKey(item.Text)] or point
+			point = map[WarpKey(item.Text)] or map[WarpKey(item.ContentText or "")] or point
 		end
 		if not point then continue end
 		local button, obj = nil, item
 		while obj and obj ~= gui do
 			if obj:IsA("GuiObject") and not obj.Visible then break end
 			if obj:IsA("ScreenGui") and not obj.Enabled then break end
-			if obj:IsA("GuiButton") then button = obj end
+			if not button and obj:IsA("GuiButton") then button = obj end
 			obj = obj.Parent
 		end
 		if obj == gui and button and button.Active then results[button] = point end
 	end
 	return results
+end
+
+local function InWarpMenu(button, gui)
+	local obj = button.Parent
+	while obj and obj ~= gui do
+		local name = WarpKey(obj.Name or "")
+		if name:find("portal", 1, true) or name:find("worldwarp", 1, true) or name == "teleport" then return true end
+		obj = obj.Parent
+	end
+	return false
 end
 
 local function TryPortalC(target, abortFn, deadline)
@@ -997,12 +1007,21 @@ local function TryPortalC(target, abortFn, deadline)
 	local fruit = data and data:FindFirstChild("DevilFruit")
 	if not fruit or not (fruit.Value == "Portal-Portal" or fruit.Value == "Portal") then return end
 	local bp = LocalPlayer:FindFirstChild("Backpack")
-	local tool = char:FindFirstChild("Portal") or (bp and bp:FindFirstChild("Portal"))
-	if not tool or not tool:IsA("Tool") or not tool.Enabled then return end
+	local function findTool(container)
+		if not container then return nil end
+		for _, name in ipairs({"Portal", "Portal-Portal"}) do
+			local obj = container:FindFirstChild(name)
+			if obj and obj:IsA("Tool") and obj:FindFirstChild("Level") then return obj end
+		end
+	end
+	local tool = findTool(char) or findTool(bp)
+	if not tool then AddLog("Portal C: chưa tìm thấy công cụ Portal") return end
+	if not tool.Enabled then return end
 	local level = tool:FindFirstChild("Level")
-	if not level or (tonumber(level.Value) or 0) < 200 then return end
+	if not level or (tonumber(level.Value) or 0) < 200 then AddLog("Portal C: cần mastery 200") return end
 	local gui = LocalPlayer.PlayerGui
-	local input = game:GetService("VirtualInputManager")
+	local touch
+	local function mouse() return game:GetService("VirtualInputManager") end
 	local user = game:GetService("UserInputService")
 	local start = hrp.Position
 	local limit = math.min(deadline, tick() + math.clamp(CONFIG.PortalTimeout, 1, 12))
@@ -1012,13 +1031,35 @@ local function TryPortalC(target, abortFn, deadline)
 			and not user:GetFocusedTextBox()
 	end
 	if not safe() then return end
+	if user.TouchEnabled then
+		pcall(function() touch = user:CreateVirtualInput() end)
+	end
+	local function press(button, touchOnly)
+		local p = button.AbsolutePosition + button.AbsoluteSize * 0.5
+		local top = gui:GetGuiObjectsAtPosition(p.X, p.Y)[1]
+		if not top or (top ~= button and not top:IsDescendantOf(button)) or not safe() then return false end
+		local inset = GuiService:GetGuiInset()
+		if touch then
+			local pos = touch.ScreenInsets == Enum.ScreenInsets.None and p + inset or p
+			touch:SendTouch(1, Enum.UserInputState.Begin, pos)
+			task.wait(0.07)
+			touch:SendTouch(1, safe() and Enum.UserInputState.End or Enum.UserInputState.Cancel, pos)
+		elseif not touchOnly then
+			local pos, input = p + inset, mouse()
+			input:SendMouseButtonEvent(pos.X,pos.Y,0,true,game,0)
+			input:SendMouseButtonEvent(pos.X,pos.Y,0,false,game,0)
+		else
+			return false
+		end
+		return true
+	end
 	local previous = char:FindFirstChildOfClass("Tool")
 	local function cast()
 		if tool.Parent ~= char then hum:EquipTool(tool) end
 		task.wait(0.18)
 		if not safe() or tool.Parent ~= char or not tool.Enabled then return end
 		local skills = gui.Main:FindFirstChild("Skills")
-		local panel = skills and skills:FindFirstChild("Portal")
+		local panel = skills and (skills:FindFirstChild(tool.Name) or skills:FindFirstChild("Portal") or skills:FindFirstChild("Portal-Portal"))
 		local slot = panel and panel:FindFirstChild("C")
 		local cd = slot and slot:FindFirstChild("Cooldown")
 		if cd and cd:IsA("GuiObject") and cd.Visible and cd.AbsoluteSize.X > 1 then return end
@@ -1034,13 +1075,19 @@ local function TryPortalC(target, abortFn, deadline)
 		local before = WarpButtons(gui, map)
 		if not safe() then return end
 		portalReadyAt = tick() + 12
-		input:SendKeyEvent(true, Enum.KeyCode.C, false, game)
-		input:SendKeyEvent(false, Enum.KeyCode.C, false, game)
-		local clicked = false
+		local tapped = touch and slot and slot:IsA("GuiObject") and slot.Visible and press(slot, true)
+		if not tapped then
+			if not safe() then return end
+			local input = mouse()
+			input:SendKeyEvent(true, Enum.KeyCode.C, false, game)
+			task.wait(0.07)
+			input:SendKeyEvent(false, Enum.KeyCode.C, false, game)
+		end
+		local clicked, seen, obstructed = false, false, false
 		while safe() do
 			task.wait(0.12)
 			if not safe() then break end
-			if (hrp.Position - start).Magnitude > 300 then
+			if (hrp.Position - start).Magnitude > 300 and (target - hrp.Position).Magnitude + 100 < (target - start).Magnitude then
 				AddLog("Portal C: đã đổi vị trí, tính lại đường đi")
 				return
 			end
@@ -1054,16 +1101,16 @@ local function TryPortalC(target, abortFn, deadline)
 				local d = (target - point).Magnitude
 				if d < cost then best, cost = button, d end
 			end
-			if count < 2 or not best then continue end
-			local p = best.AbsolutePosition + best.AbsoluteSize * 0.5
-			local top = gui:GetGuiObjectsAtPosition(p.X, p.Y)[1]
-			if not top or not (top == best or top:IsDescendantOf(best)) then continue end
-			if not safe() then break end
-			input:SendMouseButtonEvent(p.X,p.Y,0,true,game,0)
-			input:SendMouseButtonEvent(p.X,p.Y,0,false,game,0)
-			clicked = true
+			if count > 0 then seen = true end
+			if not best or (count < 2 and not InWarpMenu(best, gui)) then continue end
+			clicked = press(best, false)
+			obstructed = not clicked
 		end
-		if WarpAllowed() then AddLog("Portal C: chưa xác nhận dịch chuyển, dùng đường thường") end
+		if WarpAllowed() then
+			local reason = clicked and "đã chọn nhưng chưa tới gần đích" or obstructed and "nút bị che"
+				or seen and "không có điểm đến phù hợp" or "chưa nhận diện menu"
+			AddLog("Portal C: " .. reason .. ", bay thường")
+		end
 	end
 	local ok, err = pcall(cast)
 	if WarpAllowed() and LocalPlayer.Character == char and tool.Parent == char and previous ~= tool then
