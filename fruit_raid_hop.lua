@@ -17,6 +17,9 @@ local CONFIG = {
 
 	Team                = "Marines",             -- "Marines" (Hai Quan) hoac "Pirates"
 	TweenSpeed          = 190,                   -- Toc do bay mac dinh tu sv.lua (kep trong 150..200)
+	UsePortalC          = true,  -- Chi nhat trai / den phong truoc Raid
+	PortalMinDistance   = 1500,
+	PortalTimeout       = 5,
 	UseSea3Portals      = true,                  -- Sea 3: check cong da mo chua va di qua cong cho nhanh
 	KeepFruitAbovePrice = 2000000,               -- Trai trung > 2,000,000 Beli (hoac chua ro gia) -> giu lai & dung hop
 	RaidChip            = "Flame",               -- "Flame", "Ice", "Quake", "Light", "Dark", "Spider", "Rumble", "Magma", "Buddha", "Sand", "Phoenix", "Dough", hoac "Auto"
@@ -318,7 +321,7 @@ local function CreateStatusUI()
 		MakeCorner(dot, 5)
 
 		local title = MakeLabel(header, UDim2.new(0, 28, 0, 0), UDim2.new(1, -138, 1, 0), 13, Color3.fromRGB(255, 255, 255), Enum.Font.GothamBold)
-		title.Text = string.format("Fruit Raid Hop • Sea %d", CURRENT_SEA)
+		title.Text = string.format("FRH PC1 • Sea %d", CURRENT_SEA)
 
 		local minBtn = Instance.new("TextButton")
 		minBtn.Size = UDim2.new(0, 26, 0, 22)
@@ -500,6 +503,29 @@ end
 -- ============================================================================
 -- 5. CHON PHE HAI QUAN & CHONG KICK AFK
 -- ============================================================================
+local function GetStartupWaitReason()
+	local char = LocalPlayer.Character
+	if not char then
+		return "Chưa có nhân vật. Kiểm tra màn hình chọn phe."
+	end
+	if not char:FindFirstChild("HumanoidRootPart") or not char:FindFirstChildOfClass("Humanoid") then
+		return "Nhân vật đang tải (thiếu Humanoid hoặc HumanoidRootPart)."
+	end
+
+	local hasData = LocalPlayer:FindFirstChild("Data") ~= nil
+	local hasMap = workspace:FindFirstChild("Map") ~= nil
+	if not hasData and not hasMap then
+		return "Nhân vật đã tải, đang thiếu Data và Map."
+	end
+	if not hasData then
+		return "Nhân vật đã tải, đang thiếu Data."
+	end
+	if not hasMap then
+		return "Nhân vật đã tải, đang thiếu Map."
+	end
+	return nil
+end
+
 local function JoinTeam(teamName)
 	SetStatus("1/6 Chọn phe", "Đang vào phe " .. tostring(teamName) .. "...", "info")
 	AddLog("Đang chọn phe " .. tostring(teamName))
@@ -512,21 +538,18 @@ local function JoinTeam(teamName)
 		task.wait(1)
 	end
 
-	-- Co timeout de khong treo vinh vien neu Data/Map loi tai
+	if LocalPlayer.Character and not stopRequested then
+		SetStatus("1/6 Chờ tải game", "Đang kiểm tra nhân vật, Data và Map...", "info")
+	end
+
 	while tick() < deadline and not stopRequested do
-		local char = LocalPlayer.Character
-		if char
-			and char:FindFirstChild("HumanoidRootPart")
-			and char:FindFirstChildOfClass("Humanoid")
-			and LocalPlayer:FindFirstChild("Data")
-			and workspace:FindFirstChild("Map")
-		then
-			AddLog("Đã vào nhân vật & tải xong Map")
+		if not GetStartupWaitReason() then
+			AddLog("Nhân vật, Data và Map đã xuất hiện")
 			return true
 		end
 		task.wait(0.25)
 	end
-	return false, "TIMEOUT_JOIN_TEAM"
+	return false, GetStartupWaitReason() or "Game sẵn sàng sau thời hạn khởi động."
 end
 
 TrackConn(LocalPlayer.Idled:Connect(function()
@@ -845,7 +868,180 @@ local function PickBestSea3PortalStep(myPos, targetPos)
 	return bestStep
 end
 
-local function MoveToCFrame(targetCF, stopRadius, timeoutSec, abortFn, statusPrefix, allowPortal)
+local function IsRaidTimerActive()
+	local ok, visible = pcall(function()
+		return LocalPlayer.PlayerGui.Main.TopHUDList.RaidTimer.Visible
+	end)
+	return ok and visible == true
+end
+
+-- PC1: opt-in only on fruit and lab travel. No raid or recursive gateway legs.
+local portalReadyAt = 0
+local function WarpAllowed()
+	if not CONFIG.UsePortalC or not (World2 or World3) or stopRequested or inRaidActive or isHovering then
+		return false
+	end
+	local ok, visible = pcall(function()
+		return LocalPlayer.PlayerGui.Main.TopHUDList.RaidTimer.Visible
+	end)
+	return ok and visible == false
+end
+
+local function WarpKey(name)
+	return (name:lower():gsub("<.->", ""):gsub("[^a-z0-9]", ""))
+end
+
+-- Approximate island centers from sv.lua, used for scoring only, never as a teleport.
+local function WarpMap()
+	local map = {}
+	local function add(x,y,z,...)
+		local point = Vector3.new(x,y,z)
+		for _, name in ipairs({...}) do map[WarpKey(name)] = point end
+	end
+	if World2 then
+		add(-6556,310,-4749,"Hot and Cold","Cold","Docks 4","Laboratory")
+		add(-5478,16,-5247,"Lava","Magma Side")
+		add(-2372,73,-3166,"Green Zone","Docks 3")
+		add(-385,73,297,"Cafe","Kingdom of Rose")
+		add(430,210,-432,"Factory")
+		add(-1837,45,1360,"Colosseum")
+		add(-5572,195,-795,"Graveyard","Ghost Island")
+		add(1385,454,-4990,"Snow Mountain","Snow")
+		add(5400,28,-6237,"Ice Castle","Frosted Island")
+		add(-3043,239,-10192,"Forgotten Island","Forgotten")
+		add(4749,8,2850,"Usoapp Island","Usoap")
+		add(902,125,33072,"Haunted Ship","Cursed Ship")
+	else
+		add(-5017,315,-2823,"Sea Castle","Castle on the Sea","Castle")
+		add(-287,30,5388,"Port Town","Port")
+		add(5245,602,251,"Hydra","Hydra Island","Hydra Town")
+		add(2443,36,-6573,"Great Tree")
+		add(-12548,337,-7481,"Mansion")
+		add(-10016,332,-8326,"Floating Turtle","Turtle Mountain","Turtle")
+		add(-9509,142,5535,"Haunted Castle","Haunted")
+		add(-2131,38,-10106,"Peanut","Peanut Island")
+		add(-950,59,-10907,"Ice Cream","Ice Cream Island")
+		add(-1762,38,-11878,"Cake","Cake Land","Cake Loaf")
+		add(-16204,9,479,"Tiki","Tiki Outpost")
+	end
+	local wo = workspace:FindFirstChild("_WorldOrigin")
+	local loc = wo and wo:FindFirstChild("Locations")
+	if loc then
+		for _, part in ipairs(loc:GetChildren()) do
+			local key = WarpKey(part.Name)
+			if part:IsA("BasePart") and not key:match("^island%d+$") and not map[key] then
+				map[key] = part.Position
+			end
+		end
+	end
+	return map
+end
+
+local function WarpButtons(gui, map)
+	local results = {}
+	for _, item in ipairs(gui:GetDescendants()) do
+		if not (item:IsA("GuiButton") or item:IsA("TextLabel")) then continue end
+		local point = map[WarpKey(item.Name)]
+		if item:IsA("TextButton") or item:IsA("TextLabel") then
+			point = map[WarpKey(item.Text)] or point
+		end
+		if not point then continue end
+		local button, obj = nil, item
+		while obj and obj ~= gui do
+			if obj:IsA("GuiObject") and not obj.Visible then break end
+			if obj:IsA("ScreenGui") and not obj.Enabled then break end
+			if obj:IsA("GuiButton") then button = obj end
+			obj = obj.Parent
+		end
+		if obj == gui and button and button.Active then results[button] = point end
+	end
+	return results
+end
+
+local function TryPortalC(target, abortFn, deadline)
+	if not WarpAllowed() or tick() < portalReadyAt then return end
+	local alive, char, hrp, hum = IsCharacterAlive()
+	if not alive or (target - hrp.Position).Magnitude < CONFIG.PortalMinDistance then return end
+	local data = LocalPlayer:FindFirstChild("Data")
+	local fruit = data and data:FindFirstChild("DevilFruit")
+	if not fruit or not (fruit.Value == "Portal-Portal" or fruit.Value == "Portal") then return end
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	local tool = char:FindFirstChild("Portal") or (bp and bp:FindFirstChild("Portal"))
+	if not tool or not tool:IsA("Tool") or not tool.Enabled then return end
+	local level = tool:FindFirstChild("Level")
+	if not level or (tonumber(level.Value) or 0) < 200 then return end
+	local gui = LocalPlayer.PlayerGui
+	local input = game:GetService("VirtualInputManager")
+	local user = game:GetService("UserInputService")
+	local start = hrp.Position
+	local limit = math.min(deadline, tick() + math.clamp(CONFIG.PortalTimeout, 1, 12))
+	local function safe()
+		return WarpAllowed() and tick() < limit and hum.Health > 0
+			and LocalPlayer.Character == char and not (abortFn and abortFn())
+			and not user:GetFocusedTextBox()
+	end
+	if not safe() then return end
+	local previous = char:FindFirstChildOfClass("Tool")
+	local function cast()
+		if tool.Parent ~= char then hum:EquipTool(tool) end
+		task.wait(0.18)
+		if not safe() or tool.Parent ~= char or not tool.Enabled then return end
+		local skills = gui.Main:FindFirstChild("Skills")
+		local panel = skills and skills:FindFirstChild("Portal")
+		local slot = panel and panel:FindFirstChild("C")
+		local cd = slot and slot:FindFirstChild("Cooldown")
+		if cd and cd:IsA("GuiObject") and cd.Visible and cd.AbsoluteSize.X > 1 then return end
+		local map = WarpMap()
+		local worthwhile = false
+		for _, point in pairs(map) do
+			if (target - point).Magnitude + 500 < (target - start).Magnitude then
+				worthwhile = true
+				break
+			end
+		end
+		if not worthwhile then return end
+		local before = WarpButtons(gui, map)
+		if not safe() then return end
+		portalReadyAt = tick() + 12
+		input:SendKeyEvent(true, Enum.KeyCode.C, false, game)
+		input:SendKeyEvent(false, Enum.KeyCode.C, false, game)
+		local clicked = false
+		while safe() do
+			task.wait(0.12)
+			if not safe() then break end
+			if (hrp.Position - start).Magnitude > 300 then
+				AddLog("Portal C: đã đổi vị trí, tính lại đường đi")
+				return
+			end
+			if clicked then continue end
+			if tool.Parent ~= char then break end
+			local best, count = nil, 0
+			local cost = (target - start).Magnitude - 500
+			for button, point in pairs(WarpButtons(gui, map)) do
+				if before[button] then continue end
+				count += 1
+				local d = (target - point).Magnitude
+				if d < cost then best, cost = button, d end
+			end
+			if count < 2 or not best then continue end
+			local p = best.AbsolutePosition + best.AbsoluteSize * 0.5
+			local top = gui:GetGuiObjectsAtPosition(p.X, p.Y)[1]
+			if not top or not (top == best or top:IsDescendantOf(best)) then continue end
+			if not safe() then break end
+			input:SendMouseButtonEvent(p.X,p.Y,0,true,game,0)
+			input:SendMouseButtonEvent(p.X,p.Y,0,false,game,0)
+			clicked = true
+		end
+		if WarpAllowed() then AddLog("Portal C: chưa xác nhận dịch chuyển, dùng đường thường") end
+	end
+	local ok, err = pcall(cast)
+	if WarpAllowed() and LocalPlayer.Character == char and tool.Parent == char and previous ~= tool then
+		if previous and previous.Parent == bp then hum:EquipTool(previous) else hum:UnequipTools() end
+	end
+	if not ok then error(err) end
+end
+
+local function MoveToCFrame(targetCF, stopRadius, timeoutSec, abortFn, statusPrefix, allowPortal, useWarp)
 	stopRadius = stopRadius or 8
 	timeoutSec = timeoutSec or 90
 	if allowPortal == nil then
@@ -854,6 +1050,11 @@ local function MoveToCFrame(targetCF, stopRadius, timeoutSec, abortFn, statusPre
 	local deadline = tick() + timeoutSec
 	local targetPos = typeof(targetCF) == "CFrame" and targetCF.Position or targetCF
 	local destCF = typeof(targetCF) == "CFrame" and targetCF or CFrame.new(targetCF)
+	if useWarp and allowPortal and not inRaidActive then
+		local ok, why = pcall(TryPortalC, targetPos, abortFn, deadline)
+		if not ok then AddLog("Portal C: " .. tostring(why)) end
+		if inRaidActive or IsRaidTimerActive() then return false, "raid" end
+	end
 
 	while tick() < deadline do
 		if stopRequested or (abortFn and abortFn()) then
@@ -874,7 +1075,7 @@ local function MoveToCFrame(targetCF, stopRadius, timeoutSec, abortFn, statusPre
 			task.wait(0.1)
 		end
 
-		if HandleSubmergedTransition(targetPos, hrp) then
+		if not inRaidActive and HandleSubmergedTransition(targetPos, hrp) then
 			continue
 		end
 
@@ -1138,7 +1339,7 @@ local function GetPhysicalFruitsInBag()
 	local char = LocalPlayer.Character
 	local bp   = LocalPlayer:FindFirstChild("Backpack")
 
-	for _, container in ipairs({ bp, char }) do
+	for _, container in ipairs({ bp or false, char }) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
 				if child:IsA("Tool") and not seen[child] then
@@ -1200,7 +1401,7 @@ local function CollectAllFruits()
 
 		local ok, reason = MoveToCFrame(handle.CFrame, 6, 90, function()
 			return not (inst and inst.Parent and handle and handle.Parent)
-		end, { step = "2/6 Nhặt trái", label = "Bay tới " .. inst.Name })
+		end, { step = "2/6 Nhặt trái", label = "Bay tới " .. inst.Name }, true, true)
 
 		if ok and inst.Parent and handle.Parent then
 			-- Khong dung firetouchinterest de tranh vang game tren mot so executor; cham truc tiep giong sv.lua L8459
@@ -1397,18 +1598,6 @@ end
 -- ============================================================================
 -- 8. DI RAID KHI TRAI BI TRUNG <= 2M BELI (SEA 2 / SEA 3)
 -- ============================================================================
-local BOSS_NAMES = {
-	["The Gorilla King"] = true, ["Chef"] = true, ["The Saw"] = true, ["Yeti"] = true,
-	["Mob Leader"] = true, ["Vice Admiral"] = true, ["Saber Expert"] = true, ["Warden"] = true,
-	["Chief Warden"] = true, ["Swan"] = true, ["Magma Admiral"] = true, ["Fishman Lord"] = true,
-	["Wysper"] = true, ["Thunder God"] = true, ["Cyborg"] = true, ["Ice Admiral"] = true,
-	["Greybeard"] = true, ["Diamond"] = true, ["Jeremy"] = true, ["Orbitus"] = true,
-	["Don Swan"] = true, ["Smoke Admiral"] = true, ["Awakened Ice Admiral"] = true,
-	["Tide Keeper"] = true, ["Darkbeard"] = true, ["Cursed Captain"] = true, ["Order"] = true,
-	["Stone"] = true, ["Hydra Leader"] = true, ["Kilo Admiral"] = true, ["Captain Elephant"] = true,
-	["Beautiful Pirate"] = true, ["Cake Queen"] = true, ["Longma"] = true, ["Soul Reaper"] = true,
-}
-
 local function EquipByToolTip(toolTip)
 	local char = LocalPlayer.Character
 	if not char then
@@ -1416,7 +1605,7 @@ local function EquipByToolTip(toolTip)
 	end
 	local held = char:FindFirstChildOfClass("Tool")
 	if held and held.ToolTip == toolTip then
-		return
+		return held
 	end
 	local bp = LocalPlayer:FindFirstChild("Backpack")
 	local hum = char:FindFirstChildOfClass("Humanoid")
@@ -1426,7 +1615,7 @@ local function EquipByToolTip(toolTip)
 	for _, t in ipairs(bp:GetChildren()) do
 		if t:IsA("Tool") and t.ToolTip == toolTip then
 			hum:EquipTool(t)
-			return
+			return t
 		end
 	end
 end
@@ -1515,129 +1704,220 @@ local function GetRaidLabAndModel()
 	return entryCF, bestModel
 end
 
-local function FindRaidIslandAndIndex()
-	local _, _, hrp = IsCharacterAlive()
-	local wo = workspace:FindFirstChild("_WorldOrigin")
-	local locations = wo and wo:FindFirstChild("Locations")
-	if not (hrp and locations) then
-		return nil, 0
-	end
-
-	local nearestDist = math.huge
-	local currentIdx  = 0
-	local highestIdx  = 0
-	local targetPart  = nil
-
-	for _, child in ipairs(locations:GetChildren()) do
-		local idx = tonumber(string.match(child.Name, "Island (%d+)"))
-		if idx then
-			local d = (child.Position - hrp.Position).Magnitude
-			if d < nearestDist then
-				nearestDist = d
-				currentIdx = idx
-			end
-			if d <= 2000 and idx > highestIdx then
-				highestIdx = idx
-				targetPart = child
+-- Raid markers may stream out. Keep the last verified position, not the Instance.
+local function RaidMarker(index, origin, limit)
+	local world = workspace:FindFirstChild("_WorldOrigin")
+	local locations = world and world:FindFirstChild("Locations")
+	if not locations then return nil end
+	local nearest
+	for _, part in ipairs(locations:GetChildren()) do
+		if part.Name == "Island " .. index and part:IsA("BasePart") then
+			local dist = (part.Position - origin).Magnitude
+			if dist <= limit then
+				limit, nearest = dist, part.Position
 			end
 		end
 	end
-	return targetPart, currentIdx
+	return nearest
 end
 
-local function FindNearestEnemy(maxDist)
-	maxDist = maxDist or 1000
-	local _, _, hrp = IsCharacterAlive()
+local function RaidTargetValid(mob, root, hum, center)
+	return mob and mob.Parent and root and root.Parent == mob
+		and hum and hum.Parent == mob and hum.Health > 0
+		and math.abs(root.Position.Y - center.Y) <= 180
+		and (root.Position - center).Magnitude <= 330
+end
+
+local function RaidEnemy(center, playerPos, skip, untilTime)
 	local enemies = workspace:FindFirstChild("Enemies")
-	if not (hrp and enemies) then
-		return nil
-	end
-
-	local bestDist = maxDist
-	local bestMob  = nil
+	if not enemies then return nil end
+	local best, bestRoot, bestHum
+	local distance = math.huge
 	for _, mob in ipairs(enemies:GetChildren()) do
-		local mHrp = mob:FindFirstChild("HumanoidRootPart")
-		local mHum = mob:FindFirstChildOfClass("Humanoid")
-		if mHrp and mHum and mHum.Health > 0 then
-			local d = (mHrp.Position - hrp.Position).Magnitude
-			if d < bestDist then
-				bestDist = d
-				bestMob = mob
+		if mob == skip and tick() < untilTime then continue end
+		local root = mob:FindFirstChild("HumanoidRootPart")
+		local hum = mob:FindFirstChildOfClass("Humanoid")
+		if RaidTargetValid(mob, root, hum, center) then
+			local d = (root.Position - playerPos).Magnitude
+			if d < distance then
+				best, bestRoot, bestHum, distance = mob, root, hum, d
 			end
 		end
 	end
-	return bestMob
+	return best, bestRoot, bestHum
 end
 
-local function PullNearbyMobs(anchorPos)
-	local enemies = workspace:FindFirstChild("Enemies")
-	if not enemies then
-		return
-	end
-	if CONFIG.UseUnsafeSimulationRadius and sethiddenproperty then
-		pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 2000)
-	end
-	local count = 0
-	for _, mob in ipairs(enemies:GetChildren()) do
-		if count >= 6 then
-			break
-		end
-		local mHrp = mob:FindFirstChild("HumanoidRootPart")
-		local mHum = mob:FindFirstChildOfClass("Humanoid")
-		if mHrp and mHum and mHum.Health > 0 and not BOSS_NAMES[mob.Name] then
-			if (mHrp.Position - anchorPos).Magnitude <= 250 and not mHrp.Anchored then
-				local okNet = (mHrp.ReceiveAge == 0)
-				if isnetworkowner then
-					local ok, owned = pcall(isnetworkowner, mHrp)
-					if ok then
-						okNet = owned
-					end
-				end
-				if okNet then
-					count += 1
-					mHum.WalkSpeed = 0
-					mHum.JumpPower = 0
-					mHum.PlatformStand = true
-					mHrp.CanCollide = false
-					mHrp.CFrame = CFrame.new(anchorPos)
-					mHrp.AssemblyLinearVelocity = Vector3.zero
-				end
+local function ResumeAnchor(origin)
+	local best, idx, distance = nil, 0, 2000
+	for i = 1, 5 do
+		local point = RaidMarker(i, origin, distance)
+		if point then
+			local d = (point - origin).Magnitude
+			if d <= 380 or RaidEnemy(point, point, nil, 0) then
+				best, idx, distance = point, i, d
 			end
 		end
 	end
+	return best, idx
 end
 
-local cachedNetModule = nil
-local function FastHitTarget(targetHrp)
-	if not (targetHrp and targetHrp.Parent) then
-		return
+local function FightRaid(chipName, spawnPos, resume)
+	local deadline = tick() + 900
+	local index, center = 1, nil
+	local nextCheck = 0
+	local timerLost, emptySince, missingSince
+	local focus, lastHp, progressAt
+	local skip, skipUntil = nil, 0
+	local recovering = false
+	local nextAttack = 0
+	local step = "5/6 Đang Raid"
+	local function low(hum)
+		return hum.MaxHealth > 0 and hum.Health <= hum.MaxHealth * 0.35
 	end
-	local ok = pcall(function()
-		if not cachedNetModule then
-			cachedNetModule = require(ReplicatedStorage.Modules.Net)
-		end
-		local regAtk = ReplicatedStorage.Modules.Net:FindFirstChild("RE/RegisterAttack")
-		if regAtk then
-			regAtk:FireServer(0.1)
-		end
-		local regHit = cachedNetModule:RemoteEvent("RegisterHit", true)
-		if regHit then
-			regHit:FireServer(targetHrp)
-		end
-	end)
-	if not ok then
-		pcall(function()
-			VirtualUser:CaptureController()
-			VirtualUser:ClickButton1(Vector2.new(0, 0))
-		end)
+	local function fly(pos, label, cancel)
+		isHovering = false
+		local ok, why = MoveToCFrame(CFrame.new(pos), 10, 16, function()
+			local alive, _, _, hum = IsCharacterAlive()
+			return not alive or not IsRaidTimerActive() or tick() >= deadline
+				or (not recovering and low(hum)) or (cancel and cancel())
+		end, { step = step, label = label }, false)
+		if not ok and why == "timeout" then AddLog("Bay quá hạn: " .. label) end
+		return ok
 	end
-end
+	local function hover(hrp, pos, target)
+		StopTween(true)
+		isHovering = true
+		hrp.CFrame = target and CFrame.lookAt(pos, target) or CFrame.new(pos)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+	end
 
-local function IsRaidTimerActive()
-	local ok, visible = pcall(function()
-		return LocalPlayer.PlayerGui.Main.TopHUDList.RaidTimer.Visible
-	end)
-	return ok and visible == true
+	while tick() < deadline and not stopRequested do
+		task.wait(0.12)
+		if stopRequested then break end
+		local alive, _, hrp, hum = IsCharacterAlive()
+		if not alive then return false, "RAID_DEAD" end
+		if not IsRaidTimerActive() then
+			timerLost = timerLost or tick()
+			if tick() - timerLost >= 8 then
+				if index == 5 and center and (hrp.Position - center).Magnitude <= 550 then
+					return true
+				end
+				return false, "RAID_TIMER_LOST"
+			end
+			SetStatus(step, "Chờ xác nhận kết thúc Raid...", "warn")
+			continue
+		end
+		timerLost = nil
+		if not center then
+			-- Do not lock onto a distant marker while waiting for the raid teleport.
+			local origin = spawnPos or hrp.Position
+			if resume then
+				center, index = ResumeAnchor(origin)
+			else
+				center = RaidMarker(1, origin, 380)
+			end
+			if not center and missingSince and tick() - missingSince >= 1.5 then
+				local nearby = RaidEnemy(origin, origin, nil, 0)
+				local distant = RaidMarker(1, origin, 2000)
+				if not resume and distant and RaidEnemy(distant, distant, nil, 0) and not nearby then
+					center = distant
+				elseif nearby and spawnPos then
+					center = origin
+					AddLog("Đảo 1: tạm neo tại điểm xuất hiện có NPC")
+				end
+			end
+			if not center then
+				missingSince = missingSince or tick()
+				if tick() - missingSince > 30 then return false, "RAID_NO_ISLAND_1" end
+				SetStatus(step, "Chờ tải Đảo 1, không đuổi NPC ngoài Raid", "warn")
+				continue
+			end
+			AddLog("Đã xác định Đảo " .. index .. " | cách " .. math.floor((hrp.Position - center).Magnitude))
+		end
+
+		if tick() >= nextCheck then
+			nextCheck = tick() + 2
+			local marker = RaidMarker(index, center, 220)
+			if marker then center = marker end
+		end
+		local tag = chipName .. " | Đảo " .. index .. "/5"
+		if low(hum) then recovering = true end
+		if recovering and hum.Health >= hum.MaxHealth * 0.65 then recovering = false end
+		local rest = center + Vector3.new(0, recovering and 120 or 60, 0)
+		if recovering or (hrp.Position - center).Magnitude > 360 then
+			focus, emptySince = nil, nil
+			local label = tag .. (recovering and " | Hồi máu" or " | Về đảo")
+			SetStatus(step, label, "warn")
+			if (hrp.Position - rest).Magnitude > 80 then
+				fly(rest, label)
+			else
+				hover(hrp, rest)
+			end
+			continue
+		end
+
+		local mob, root, targetHum = RaidEnemy(center, hrp.Position, skip, skipUntil)
+		if not mob then
+			focus = nil
+			if tick() < skipUntil then
+				emptySince = nil
+			else
+				emptySince = emptySince or tick()
+			end
+			if index < 5 and emptySince and tick() - emptySince >= 2 then
+				local nextPos = RaidMarker(index + 1, center, 2000)
+				if nextPos and (nextPos - center).Magnitude < 100 then nextPos = nil end
+				if nextPos then
+					index, center, emptySince = index + 1, nextPos, nil
+					AddLog("Chuyển đến Đảo " .. index)
+					continue
+				end
+			end
+			SetStatus(step, tag .. " | Chờ NPC hoặc đảo kế tiếp", "info")
+			if (hrp.Position - rest).Magnitude > 80 then
+				fly(rest, tag .. " | Về tâm đảo")
+			else
+				hover(hrp, rest)
+			end
+			continue
+		end
+
+		emptySince = nil
+		local start = root.Position
+		local dest = start + Vector3.new(0, math.clamp(CONFIG.FarmHeight, 10, 60), 4)
+		if (hrp.Position - dest).Magnitude > 80 then
+			focus = nil
+			fly(dest, tag .. " | Tới NPC", function()
+				return not RaidTargetValid(mob, root, targetHum, center)
+					or (root.Position - start).Magnitude > 55
+			end)
+			continue
+		end
+
+		hover(hrp, dest, start)
+		if focus ~= mob or targetHum.Health < lastHp then
+			focus, progressAt = mob, tick()
+		end
+		lastHp = targetHum.Health
+		if tick() - progressAt >= 5 then
+			AddLog("HP NPC không giảm trong 5s: " .. mob.Name .. " | " .. CONFIG.WeaponType)
+			skip, skipUntil, focus = mob, tick() + 3, nil
+			fly(rest, tag .. " | Đổi mục tiêu")
+			continue
+		end
+		SetStatus(step, tag .. " | " .. mob.Name .. " | HP " .. math.ceil(lastHp), "info")
+		if tick() >= nextAttack then
+			nextAttack = tick() + 0.2
+			local tool = EquipByToolTip(CONFIG.WeaponType)
+			if tool and tool.Enabled and tool.Parent == LocalPlayer.Character then
+				local ok = pcall(function() tool:Activate() end)
+				if not ok then SetStatus(step, tag .. " | Không kích hoạt được vũ khí", "warn") end
+			elseif not tool then
+				SetStatus(step, tag .. " | Thiếu vũ khí: " .. CONFIG.WeaponType, "warn")
+			end
+		end
+	end
+	return false, stopRequested and "STOPPED" or "RAID_TIMEOUT"
 end
 
 local function HasAnyProtectedRareFruitInBag()
@@ -1700,7 +1980,7 @@ local function RunRaidWithFruit(fruitEntry)
 
 	-- 1. Neu chua co chip thi mua bang trai trung
 	if not HasChip() then
-		MoveToCFrame(entryCF, 15, 90, nil, { step = "5/6 Mua chip Raid", label = "Bay tới phòng Raid" })
+		MoveToCFrame(entryCF, 15, 90, nil, { step = "5/6 Mua chip Raid", label = "Bay tới phòng Raid" }, true, true)
 		if stopRequested then
 			return false, "STOPPED"
 		end
@@ -1739,7 +2019,7 @@ local function RunRaidWithFruit(fruitEntry)
 	end
 
 	-- 2. Di toi dung nut ClickDetector & bam bat dau
-	MoveToCFrame(entryCF, 10, 60, nil, { step = "5/6 Vào Raid", label = "Bay vào phòng Summon" })
+	MoveToCFrame(entryCF, 10, 60, nil, { step = "5/6 Vào Raid", label = "Bay vào phòng Summon" }, true, true)
 	EquipByName("Special Microchip")
 	task.wait(0.3)
 
@@ -1768,88 +2048,24 @@ local function RunRaidWithFruit(fruitEntry)
 		return false, "START_RAID_FAILED"
 	end
 
+	inRaidActive = true
+	StopTween(false)
+	local _, _, raidRoot = IsCharacterAlive()
+	local spawnPos = raidRoot and (raidRoot.Position - entryCF.Position).Magnitude > 2000 and raidRoot.Position or nil
 	AddLog("Bắt đầu Raid " .. chipName .. " (" .. fruitEntry.Name .. ")")
 	SendTelegram(string.format("⚔️ Da bat dau Raid [%s] bang trai trung: %s", chipName, fruitEntry.Name))
 
 	-- 3. Danh qua 5 dao cho toi khi het Raid
-	inRaidActive = true
-	local raidTimeout = tick() + 900
-	local noTimerSince = nil
-
-	while tick() < raidTimeout and not stopRequested do
-		local raidIsland, islandIdx = FindRaidIslandAndIndex()
-		local timerActive = IsRaidTimerActive()
-		if not timerActive then
-			noTimerSince = noTimerSince or tick()
-			if not raidIsland or (tick() - noTimerSince) >= 8 then
-				break
-			end
-		else
-			noTimerSince = nil
-		end
-
-		SetStatus("5/6 Đang Raid", string.format("Chip: %s | Đảo: %d/5 | Timer: %s", chipName, islandIdx, timerActive and "ON" or "OFF"), "info")
-
-		local enemy = FindNearestEnemy(1200)
-		if enemy then
-			local mHrp = enemy:FindFirstChild("HumanoidRootPart")
-			local mHum = enemy:FindFirstChildOfClass("Humanoid")
-			while enemy.Parent and mHrp and mHum and mHum.Health > 0 and tick() < raidTimeout and not stopRequested do
-				local alive, _, hrp = IsCharacterAlive()
-				if not alive then
-					isHovering = false
-					StopTween(false)
-					SetStatus("5/6 Đang Raid", "Nhân vật chết, chờ hồi sinh...", "warn")
-					task.wait(0.8)
-					break
-				end
-
-				local hoverCF = mHrp.CFrame * CFrame.new(0, CONFIG.FarmHeight, 0)
-				if (hrp.Position - hoverCF.Position).Magnitude > 80 then
-					isHovering = false
-					MoveToCFrame(hoverCF, 12, 20, function()
-						return not (enemy.Parent and mHum.Health > 0)
-					end, { step = "5/6 Đang Raid", label = "Bay tới quái Đảo " .. tostring(islandIdx) })
-				else
-					isHovering = true
-					StopTween(true)
-					hrp.CFrame = hoverCF * CFrame.Angles(0, math.pi, 0)
-					hrp.AssemblyLinearVelocity = Vector3.zero
-				end
-
-				EquipByToolTip(CONFIG.WeaponType)
-				PullNearbyMobs(mHrp.Position)
-
-				if islandIdx > 3 then
-					pcall(function()
-						mHum:ChangeState(15)
-						if CONFIG.UseUnsafeSimulationRadius and sethiddenproperty then
-							sethiddenproperty(LocalPlayer, "SimulationRadius", 2000)
-						end
-					end)
-				end
-				FastHitTarget(mHrp)
-
-				task.wait(0.08)
-			end
-		elseif raidIsland then
-			isHovering = false
-			local alive, _, hrp = IsCharacterAlive()
-			if alive and (raidIsland.Position - hrp.Position).Magnitude > 140 then
-				MoveToCFrame(raidIsland.CFrame * CFrame.new(0, 60, 0), 25, 30, nil, { step = "5/6 Đang Raid", label = "Qua Đảo " .. tostring(islandIdx) })
-			else
-				task.wait(0.4)
-			end
-		else
-			isHovering = false
-			task.wait(0.5)
-		end
-	end
-
+	local ok, finished, reason = pcall(FightRaid, chipName, spawnPos)
 	inRaidActive = false
 	StopTween(false)
-	if stopRequested then
-		return false, "STOPPED"
+	if not ok then error(finished) end
+	if not finished then
+		if not stopRequested then
+			SetStatus("TẠM DỪNG (Raid)", reason, "warn")
+			AddLog("Raid dừng: " .. reason)
+		end
+		return false, reason
 	end
 
 	stats.raided += 1
@@ -1901,9 +2117,9 @@ local function QueueSelfOnTeleport()
 		end
 	end
 
-	-- Uu tien nap tu RemoteUrl neu truyen FRUIT_CFG hoac khong co file local
+	-- Prefer the patched local copy even with FRUIT_CFG; remote only by explicit override.
 	local remoteUrl = tostring(CONFIG.RemoteUrl or "")
-	if remoteUrl ~= "" and (type(env.FRUIT_CFG) == "table" or not candidatePath) then
+	if not candidatePath and remoteUrl ~= "" and type(env.FRUIT_CFG) == "table" and env.FRUIT_CFG.RemoteUrl == remoteUrl then
 		local serialized = SerializeFruitCfg()
 		local cfgLine = serialized and ("getgenv().FRUIT_CFG=" .. serialized .. "\n") or ""
 		local payload = string.format(
@@ -1919,9 +2135,11 @@ local function QueueSelfOnTeleport()
 	end
 
 	if candidatePath then
+		local serialized = SerializeFruitCfg()
+		local cfgLine = serialized and ("getgenv().FRUIT_CFG=" .. serialized .. "\n") or ""
 		local payload = string.format(
-			"repeat task.wait(0.5) until game:IsLoaded()\nloadstring(readfile(%q))()",
-			candidatePath
+			"repeat task.wait(0.5) until game:IsLoaded()\n%sloadstring(readfile(%q))()",
+			cfgLine, candidatePath
 		)
 		return pcall(qot, payload)
 	end
@@ -2302,10 +2520,26 @@ local function Main()
 		return
 	end
 	if not okJoin then
-		SetStatus("LỖI KHỞI ĐỘNG", "Quá 45s chưa vào được nhân vật/Map", "err")
-		AddLog("Lỗi JoinTeam: " .. tostring(errJoin))
-		SendTelegram("⚠️ Quá 45s chưa tải xong nhân vật/Map sau khi chọn team " .. tostring(CONFIG.Team))
+		local detail = "Hết thời gian khởi động. " .. errJoin
+		SetStatus("LỖI KHỞI ĐỘNG", detail, "err")
+		AddLog(detail)
+		SendTelegram("⚠️ " .. detail)
 		return
+	end
+
+	if IsRaidTimerActive() then
+		inRaidActive = true
+		StopTween(false)
+		AddLog("PC1: tiếp tục Raid đang chạy, khóa Portal C")
+		local ok, finished, reason = pcall(FightRaid, "Tiếp tục", nil, true)
+		inRaidActive = false
+		StopTween(false)
+		if not ok then error(finished) end
+		if not finished then
+			if not stopRequested then SetStatus("TẠM DỪNG (Raid)", reason, "warn") end
+			return
+		end
+		stats.raided += 1
 	end
 
 	if World3 and CONFIG.UseSea3Portals then
@@ -2362,14 +2596,25 @@ local function Main()
 end
 
 local okMain, errMain = pcall(Main)
+stopRequested = true
+CleanupConnections()
+for _, conn in ipairs(charConns) do
+	conn:Disconnect()
+end
+table.clear(charConns)
+StopTween(false)
+local character = LocalPlayer.Character
+local root = character and character:FindFirstChild("HumanoidRootPart")
+local clip = root and root:FindFirstChild("FruitRaidBodyClip")
+if clip then
+	clip:Destroy()
+end
+if env.FruitRaidHopRunning == runToken then
+	env.FruitRaidHopRunning = nil
+end
+
 if not okMain then
-	StopTween(false)
 	SetStatus("LỖI RUNTIME", tostring(errMain), "err")
 	AddLog("Lỗi: " .. tostring(errMain))
 	SendTelegram("❌ Script gap loi: " .. tostring(errMain))
-end
-
-if stopRequested then
-	StopTween(false)
-	CleanupConnections()
 end
