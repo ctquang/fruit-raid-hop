@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.5"
+local SCRIPT_VERSION = "PC1.6"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -534,162 +534,50 @@ local function GetStartupWaitReason()
 	return nil
 end
 
--- Use the visible picker rather than fixed coordinates or a saved team preference.
-local function PickerAction(text)
-	local key = text:gsub("<.->", ""):lower():gsub("[%s_%-]+", "")
-	key = key:gsub("Ế","ế"):gsub("Ộ","ộ"):gsub("Đ","đ"):gsub("Ả","ả"):gsub("Â","â")
-	if key == "fastmode" or key == "fastmodebutton" or key == "chếđộnhanh"
-		or key == "fastmode:on" or key == "fastmodeenabled" or key == "chếđộnhanh:bật" then return "fast" end
-	if key == "marines" or key == "marine" or key == "marinesbutton" or key == "hảiquân" then return "navy" end
-end
-
-local function PickerVisible(obj, gui)
-	while obj and obj ~= gui do
-		if obj:IsA("GuiObject") and not obj.Visible then return false end
-		if obj:IsA("ScreenGui") and not obj.Enabled then return false end
-		obj = obj.Parent
-	end
-	return obj == gui
-end
-
-local function PickerButtons(gui)
-	local result = {}
-	for _, item in ipairs(gui:GetDescendants()) do
-		local action = PickerAction(item.Name)
-		if item:IsA("TextButton") or item:IsA("TextLabel") then
-			action = PickerAction(item.ContentText) or PickerAction(item.Text) or action
-		end
-		if not action or not PickerVisible(item, gui) then continue end
-		local button = item:IsA("GuiButton") and item or item:FindFirstAncestorWhichIsA("GuiButton")
-		if not button then button = item:FindFirstChildWhichIsA("GuiButton", true) end
-		if button and button.Active and PickerVisible(button, gui) and button.AbsoluteSize.X > 0 and button.AbsoluteSize.Y > 0 then
-			result[action] = button
-		end
-		if result.fast and result.navy then break end
-	end
-	return result
-end
-
--- Chỉ chạm nút Chế Độ Nhanh. Không gửi thao tác chuột ở màn hình chọn phe.
-local function TouchFastMode(gui, button)
-	local panel = UI.Frame
-	local restore = panel and panel.Visible
-	if restore then panel.Visible = false end
-	local ok, result = pcall(function()
-		task.wait()
-		if stopRequested or not PickerVisible(button, gui) then return "Nút đã thay đổi" end
-		local center = button.AbsolutePosition + button.AbsoluteSize * 0.5
-		local top = gui:GetGuiObjectsAtPosition(center.X, center.Y)[1]
-		if not top or (top ~= button and not top:IsDescendantOf(button)) then
-			return "Nút đang bị che"
-		end
-		local input = game:GetService("UserInputService"):CreateVirtualInput()
-		if not input then return "Không hỗ trợ chạm tự động" end
-		if input.ScreenInsets == Enum.ScreenInsets.None then
-			center = center + GuiService:GetGuiInset()
-		end
-		input:SendTouch(1, Enum.UserInputState.Begin, center)
-		task.wait(0.09)
-		input:SendTouch(1, Enum.UserInputState.End, center)
-		return nil
-	end)
-	if restore and panel.Parent then panel.Visible = true end
-	if not ok then return "Không gửi được thao tác chạm" end
-	return result
-end
-
-local function FastModeOn(button)
-	if not button then return false end
-	local function isOn(text)
-		local s = text:gsub("<.->", ""):lower():gsub("[%s:%-]+", "")
-		s = s:gsub("Ế","ế"):gsub("Ộ","ộ"):gsub("Đ","đ"):gsub("Ậ","ậ")
-		return s == "fastmodeon" or s == "fastmodeenabled" or s == "chếđộnhanhbật"
-	end
-	if button:IsA("TextButton") and (isOn(button.Text) or isOn(button.ContentText)) then return true end
-	for _, item in ipairs(button:GetDescendants()) do
-		if item:IsA("TextLabel") and item.Visible and (isOn(item.Text) or isOn(item.ContentText)) then return true end
-	end
-	return false
+local function IsMarine()
+	local team = LocalPlayer.Team
+	if not team then return false end
+	local name = team.Name:lower():gsub("%s+", ""):gsub("Ả","ả"):gsub("Â","â")
+	return name == "marines" or name == "marine" or name == "hảiquân"
 end
 
 local function JoinTeam()
 	local deadline = tick() + 45
-	local reason = "Chờ màn hình chọn phe."
-	local attempted, touched, clicked, readyAt, sent = false, false, false, nil, false
-	local watched, activation, click
-	local function confirm() clicked = true end
-	local function unwatch()
-		if activation then activation:Disconnect() end
-		if click then click:Disconnect() end
-		watched, activation, click = nil, nil, nil
-	end
-	SetStatus("1/6 Chế Độ Nhanh", reason, "info")
+	local reason = "Chờ game xác nhận phe Hải Quân."
+	local pending, attempts, retryAt = false, 0, 0
+	SetStatus("1/6 Hải Quân", reason, "info")
 	while tick() < deadline and not stopRequested do
-		local team = LocalPlayer.Team
-		if team and PickerAction(team.Name) == "navy" then
-			unwatch()
-			reason = GetStartupWaitReason()
-			if not reason then
+		if IsMarine() then
+			local waiting = GetStartupWaitReason()
+			if not waiting then
 				AddLog("Đã vào Hải Quân, nhân vật và bản đồ sẵn sàng")
 				return true
 			end
+			reason = waiting
 			SetStatus("1/6 Hải Quân", reason, "info")
-		elseif not sent then
-			local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-			local buttons = gui and PickerButtons(gui) or {}
-			local fast = buttons.fast
-			if fast and watched ~= fast then
-				unwatch()
-				watched = fast
-				activation = fast.Activated:Connect(confirm)
-				click = fast.MouseButton1Click:Connect(confirm)
-			end
-			-- A successful input call is not proof of a mode change. Wait for the
-			-- ON label or the original fast button to disappear with the picker still open.
-			local changed = (touched or clicked) and watched and not fast and not PickerVisible(watched, gui)
-			if buttons.navy and (FastModeOn(fast or watched) or changed) then
-				if not readyAt then
-					readyAt = tick() + 0.5
-					AddLog("Giao diện đã đổi sau bước Chế Độ Nhanh")
-				elseif tick() >= readyAt and not stopRequested then
-					unwatch()
-					sent = true
-					reason = "Chờ game xác nhận phe Hải Quân."
-					SetStatus("1/6 Hải Quân", reason, "info")
-					AddLog("Gửi lệnh chọn Hải Quân")
-					task.spawn(function()
-						if stopRequested or tick() >= deadline then return end
-						local ok, result = pcall(function()
-							return CommF_:InvokeServer("SetTeam", "Marines")
-						end)
-						if (not ok or result == false) and not stopRequested then
-							reason = "Game chưa nhận lệnh Hải Quân. Hãy chọn Hải Quân bằng tay."
-							SetStatus("1/6 Hải Quân", reason, "warn")
-						end
-					end)
+		elseif not pending and attempts < 3 and tick() >= retryAt then
+			pending = true
+			attempts += 1
+			AddLog("Chọn Hải Quân | lần " .. attempts)
+			task.spawn(function()
+				if stopRequested or tick() >= deadline or IsMarine() then
+					pending = false
+					return
 				end
-			else
-				readyAt = nil
-				if buttons.navy and fast and not attempted and not clicked then
-					attempted = true
-					SetStatus("1/6 Chế Độ Nhanh", "Đang chạm Chế Độ Nhanh...", "info")
-					local problem = TouchFastMode(gui, fast)
-					touched = problem == nil
-					if problem then AddLog(problem) end
-					reason = "Nếu chưa bật, chạm Chế Độ Nhanh một lần. Script đang chờ."
-					SetStatus("1/6 Chế Độ Nhanh", reason, "warn")
-				elseif team and not buttons.navy then
-					reason = "Không ở phe Hải Quân. Hãy vào lại màn hình chọn phe."
-					SetStatus("1/6 Chọn phe", reason, "warn")
-				elseif clicked and fast then
-					reason = "Đã chạm nhưng chưa thấy trạng thái bật. Chưa gửi lệnh chọn phe."
-					SetStatus("1/6 Chế Độ Nhanh", reason, "warn")
+				local ok, result = pcall(function()
+					return CommF_:InvokeServer("SetTeam", "Marines")
+				end)
+				pending = false
+				retryAt = tick() + 3
+				if stopRequested or tick() >= deadline or IsMarine() then return end
+				if not ok or result == false then
+					reason = "Game chưa nhận lệnh chọn Hải Quân."
+					SetStatus("1/6 Hải Quân", reason, "warn")
 				end
-			end
+			end)
 		end
-		task.wait(0.2)
+		task.wait(0.25)
 	end
-	unwatch()
 	return false, reason
 end
 
