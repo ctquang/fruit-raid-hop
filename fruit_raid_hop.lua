@@ -4,13 +4,14 @@
 
 	HUONG DAN:
 	1. Dien Bot Token va Chat ID Telegram o muc CONFIG ben duoi (khong share file nay khi da dien token!).
-	2. Chep file vao thu muc "workspace" (ten: fruit_raid_hop.lua) HOAC "autoexec" cua executor.
+	2. Chep file vao thu muc "workspace" (ten: fruit_raid_hop.lua) HOAC "autoexec" cua executor (neu dung autoexec, dat UseAutoExec = true).
 	3. Chay o Sea 2 hoac Sea 3 neu muon tu di Raid khi trung trai <= 2M.
 ]]
 
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
+local SCRIPT_VERSION = "PC1.2"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -37,6 +38,7 @@ local CONFIG = {
 	ShowUI                    = true,                  -- Hien bang trang thai tren man hinh
 	UseUnsafeSimulationRadius = false,                 -- false de tranh vang game/kick do sethiddenproperty
 	DataFolder                = "FruitRaidHop",
+	UseAutoExec               = false, -- Chi bat neu executor da tu chay file sau moi lan hop
 	ScriptFileName            = "fruit_raid_hop.lua",  -- Ten file luu trong thu muc workspace cua executor
 	RemoteUrl                 = "https://raw.githubusercontent.com/ctquang/fruit-raid-hop/main/fruit_raid_hop.lua",
 }
@@ -62,6 +64,7 @@ local SUPPORTED_PLACES = {
 	[100117331123089] = 3,
 }
 
+if not game:IsLoaded() then game.Loaded:Wait() end
 local CURRENT_SEA = SUPPORTED_PLACES[game.PlaceId]
 if not CURRENT_SEA then
 	warn("[FruitRaidHop] Script chi ho tro Sea 1, Sea 2, Sea 3 Blox Fruits.")
@@ -74,10 +77,6 @@ if env.FruitRaidHopRunning == runToken then
 	return
 end
 env.FruitRaidHopRunning = runToken
-
-if not game:IsLoaded() then
-	game.Loaded:Wait()
-end
 
 local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -320,8 +319,18 @@ local function CreateStatusUI()
 		dot.Parent = header
 		MakeCorner(dot, 5)
 
-		local title = MakeLabel(header, UDim2.new(0, 28, 0, 0), UDim2.new(1, -138, 1, 0), 13, Color3.fromRGB(255, 255, 255), Enum.Font.GothamBold)
-		title.Text = string.format("FRH PC1 • Sea %d", CURRENT_SEA)
+		local title = MakeLabel(header, UDim2.new(0, 28, 0, 0), UDim2.new(0, 88, 1, 0), 13, Color3.fromRGB(255, 255, 255), Enum.Font.GothamBold)
+		title.Text = string.format("FRH • Sea %d", CURRENT_SEA)
+		title.TextWrapped = false
+
+		local badge = MakeLabel(header, UDim2.new(0, 120, 0.5, -10), UDim2.new(0, 98, 0, 20), 11, Color3.fromRGB(155, 224, 255), Enum.Font.GothamBold)
+		badge.Name = "Version"
+		badge.Text = "Version " .. SCRIPT_VERSION
+		badge.TextXAlignment = Enum.TextXAlignment.Center
+		badge.TextWrapped = false
+		badge.BackgroundColor3 = Color3.fromRGB(32, 65, 86)
+		badge.BackgroundTransparency = 0
+		MakeCorner(badge, 5)
 
 		local minBtn = Instance.new("TextButton")
 		minBtn.Size = UDim2.new(0, 26, 0, 22)
@@ -398,7 +407,7 @@ end
 
 CreateStatusUI()
 SetStatus("Khởi động", "Đang chuẩn bị vào server...", "info")
-AddLog("Bắt đầu chạy bản standalone + Status UI")
+AddLog("Fruit Raid Hop | Version " .. SCRIPT_VERSION)
 
 -- ============================================================================
 -- 4. HTTP REQUEST + TELEGRAM + LUU LICH SU SERVER
@@ -2097,58 +2106,80 @@ local function SerializeFruitCfg()
 	return "{" .. table.concat(parts, ",") .. "}"
 end
 
-local warnedMissingScriptFile = false
+-- The queued chunk runs in a fresh session. Local paths are executor-relative.
 local function QueueSelfOnTeleport()
-	local qot = (syn and syn.queue_on_teleport) or queue_on_teleport or (fluxus and fluxus.queue_on_teleport)
-	if type(qot) ~= "function" then
-		if not warnedMissingScriptFile then
-			warnedMissingScriptFile = true
-			AddLog("Executor thiếu queue_on_teleport (dùng autoexec)")
+	if CONFIG.UseAutoExec then
+		AddLog("Hop: dùng autoexec đã cấu hình, không xếp thêm bản chạy")
+		return true
+	end
+	local qot
+	for _, fn in pairs({queue_on_teleport, queueonteleport,
+		syn and syn.queue_on_teleport, fluxus and fluxus.queue_on_teleport}) do
+		if type(fn) == "function" then qot = fn break end
+	end
+	if not qot then return false, "Thiếu queue_on_teleport. Kiểm tra autoexec." end
+	if type(loadstring) ~= "function" then return false, "Thiếu loadstring để nạp lại." end
+
+	local paths = {CONFIG.ScriptFileName, CONFIG.DataFolder .. "/" .. CONFIG.ScriptFileName}
+	local marker = 'local SCRIPT_VERSION = "' .. SCRIPT_VERSION .. '"'
+	local function current(src)
+		return type(src) == "string" and src:find(marker, 1, true) ~= nil
+	end
+	local source
+	if type(readfile) == "function" then
+		for _, path in ipairs(paths) do
+			local ok, src = pcall(readfile, path)
+			if ok and current(src) and loadstring(src) then source = path break end
 		end
-		return false
 	end
-
-	local candidatePath = nil
-	if isfile then
-		if isfile(CONFIG.ScriptFileName) then
-			candidatePath = CONFIG.ScriptFileName
-		elseif isfile(CONFIG.DataFolder .. "/" .. CONFIG.ScriptFileName) then
-			candidatePath = CONFIG.DataFolder .. "/" .. CONFIG.ScriptFileName
+	local url = CONFIG.RemoteUrl
+	if not source then
+		if url == "" then return false, "Không có file đúng bản trong workspace và thiếu RemoteUrl." end
+		local ok, src = pcall(function() return game:HttpGet(url) end)
+		if not ok then return false, "Không tải được GitHub. Kiểm tra mạng hoặc file workspace." end
+		if not current(src) or not loadstring(src) then
+			return false, "GitHub chưa khớp " .. SCRIPT_VERSION .. ". Chép file vào workspace."
 		end
 	end
 
-	-- Prefer the patched local copy even with FRUIT_CFG; remote only by explicit override.
-	local remoteUrl = tostring(CONFIG.RemoteUrl or "")
-	if not candidatePath and remoteUrl ~= "" and type(env.FRUIT_CFG) == "table" and env.FRUIT_CFG.RemoteUrl == remoteUrl then
-		local serialized = SerializeFruitCfg()
-		local cfgLine = serialized and ("getgenv().FRUIT_CFG=" .. serialized .. "\n") or ""
-		local payload = string.format(
-			"repeat task.wait(0.5) until game:IsLoaded()\n%sloadstring(game:HttpGet(%q))()",
-			cfgLine,
-			remoteUrl
-		)
-		local ok = pcall(qot, payload)
-		if ok then
-			AddLog("Đã xếp tự chạy lại từ GitHub")
+	local payload = string.format([==[
+local path, url, marker, cfg = %q, %q, %q, %s
+local env = (type(getgenv) == "function" and getgenv()) or _G
+local function reload()
+	local deadline = os.clock() + 60
+	while not game:IsLoaded() or game.PlaceId == 0 do
+		if os.clock() >= deadline then return warn("[FRH] Game load timeout") end
+		task.wait(0.25)
+	end
+	if game.JobId ~= "" and env.FruitRaidHopRunning == game.JobId then return end
+	local function compile(ok, text)
+		if ok and type(text) == "string" and text:find(marker, 1, true) then
+			return loadstring(text)
 		end
-		return ok
 	end
-
-	if candidatePath then
-		local serialized = SerializeFruitCfg()
-		local cfgLine = serialized and ("getgenv().FRUIT_CFG=" .. serialized .. "\n") or ""
-		local payload = string.format(
-			"repeat task.wait(0.5) until game:IsLoaded()\n%sloadstring(readfile(%q))()",
-			cfgLine, candidatePath
-		)
-		return pcall(qot, payload)
+	local run
+	if path ~= "" and type(readfile) == "function" then
+		run = compile(pcall(readfile, path))
 	end
-
-	if not warnedMissingScriptFile then
-		warnedMissingScriptFile = true
-		AddLog("Không thấy file trong workspace (ok nếu chạy autoexec)")
+	if not run and url ~= "" then
+		for i = 1, 3 do
+			run = compile(pcall(function() return game:HttpGet(url) end))
+			if run then break end
+			if i < 3 then task.wait(i) end
+		end
 	end
-	return false
+	if not run then return warn("[FRH] Reload failed: check workspace or GitHub version") end
+	if cfg then env.FRUIT_CFG = cfg end
+	run()
+end
+local ok, err = pcall(reload)
+if not ok then warn("[FRH] Reload: " .. tostring(err)) end
+]==], source or "", url, marker, SerializeFruitCfg() or "nil")
+	if not loadstring(payload) then return false, "Không biên dịch được lệnh tự chạy." end
+	local ok, result = pcall(qot, payload)
+	if not ok or result == false then return false, "Executor từ chối lệnh tự chạy." end
+	AddLog("Đã xếp chạy lại " .. SCRIPT_VERSION .. " từ " .. (source or "GitHub"))
+	return true
 end
 
 local function FetchServerList()
@@ -2438,8 +2469,15 @@ local function HopToNextServer()
 			end
 
 			if not queued then
-				queued = QueueSelfOnTeleport()
+				local reason
+				queued, reason = QueueSelfOnTeleport()
+				if not queued then
+					SetStatus("TẠM DỪNG (Hop)", reason, "warn")
+					AddLog("Không hop: " .. reason)
+					return
+				end
 			end
+			if stopRequested then return end
 
 			visited[target.JobId] = os.time()
 			MarkServerVisited(target.JobId)
