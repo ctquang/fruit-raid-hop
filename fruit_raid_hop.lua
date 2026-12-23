@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.10"
+local SCRIPT_VERSION = "PC1.11"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -25,6 +25,8 @@ local CONFIG = {
 	RaidChip            = "Flame",               -- "Flame", "Ice", "Quake", "Light", "Dark", "Spider", "Rumble", "Magma", "Buddha", "Sand", "Phoenix", "Dough", hoac "Auto"
 	WeaponType          = "Melee",               -- "Melee", "Sword", "Blox Fruit", "Gun"
 	FarmHeight          = 25,                    -- Do cao bay tren dau quai khi danh Raid
+	AutoBuso            = true,                  -- Tu bat Haki Vu Trang (Buso) khi vao game va trong Raid
+	RaidKillAura        = true,                  -- Kill Aura dao 4-5 (chi chay sethiddenproperty khi UseUnsafeSimulationRadius = true)
 
 	UseFruitFeed        = true,                  -- Uu tien bao cao AllFruits; false = hop nhu PC1.6
 	FruitReportMaxAge   = 90,                    -- Bo qua tin cu hon 90 giay
@@ -1841,10 +1843,157 @@ local function ResumeAnchor(origin)
 	return best, idx
 end
 
+local lastBusoAt = 0
+local busoFailCount = 0
+local busoChar = nil
+
+local function EnsureBusoHaki(force)
+	if not CONFIG.AutoBuso then return false end
+	local alive, char = IsCharacterAlive()
+	if not alive then return false end
+	if char ~= busoChar then
+		busoChar = char
+		busoFailCount = 0
+		lastBusoAt = 0
+	end
+	local okAttr, enabled = pcall(function() return char:GetAttribute("BusoEnabled") end)
+	if okAttr and enabled == true then
+		busoFailCount = 0
+		return true
+	end
+	local cooldown = busoFailCount >= 3 and 30 or 2
+	if not force and tick() - lastBusoAt < cooldown then return false end
+	lastBusoAt = tick()
+	local ok = pcall(function()
+		CommF_:InvokeServer("Buso")
+	end)
+	local okAfter, enabledAfter = pcall(function() return char:GetAttribute("BusoEnabled") end)
+	if ok and okAfter and enabledAfter == true then
+		busoFailCount = 0
+		return true
+	end
+	busoFailCount += 1
+	return false
+end
+
+local cachedNetModule = nil
+local cachedNetTried = false
+
+local function GetAttackRemotes()
+	local modules = ReplicatedStorage:FindFirstChild("Modules")
+	local net = modules and modules:FindFirstChild("Net")
+	if not net then return nil, nil end
+	local regAtk = net:FindFirstChild("RE/RegisterAttack")
+	local regHit = net:FindFirstChild("RE/RegisterHit")
+	if not regHit and not cachedNetTried then
+		cachedNetTried = true
+		pcall(function()
+			local mod = require(net)
+			if type(mod) == "table" and type(mod.RemoteEvent) == "function" then
+				cachedNetModule = mod
+			end
+		end)
+	end
+	if not regHit and cachedNetModule then
+		pcall(function()
+			regHit = cachedNetModule:RemoteEvent("RegisterHit", true)
+		end)
+	end
+	return regAtk, regHit
+end
+
+local function FastHitTarget(hrp, targetMob, targetRoot)
+	local regAtk, regHit = GetAttackRemotes()
+	if not (regAtk and regHit) then return false end
+	local enemies = workspace:FindFirstChild("Enemies")
+	if not enemies then return false end
+
+	local hits = {}
+	local primaryPart = nil
+	local seen = {}
+	local function pushMob(mob)
+		if not mob or seen[mob] or #hits >= 8 then return end
+		local hum = mob:FindFirstChildOfClass("Humanoid")
+		local part = mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChild("Head") or mob.PrimaryPart
+		if hum and hum.Health > 0 and part and (part.Position - hrp.Position).Magnitude <= 60 then
+			seen[mob] = true
+			table.insert(hits, { mob, part })
+			primaryPart = part
+		end
+	end
+
+	pushMob(targetMob)
+	for _, mob in ipairs(enemies:GetChildren()) do
+		pushMob(mob)
+		if #hits >= 8 then break end
+	end
+	if not primaryPart then
+		if targetMob and targetRoot and (targetRoot.Position - hrp.Position).Magnitude <= 60 then
+			table.insert(hits, { targetMob, targetRoot })
+			primaryPart = targetRoot
+		else
+			return false
+		end
+	end
+
+	local ok = pcall(function()
+		-- Khop realkidmain.lua L7219/L7360-7361/L7394-7400: danh da muc tieu trong 60 studs
+		regAtk:FireServer(0)
+		regHit:FireServer(primaryPart, hits)
+	end)
+	return ok
+end
+
+local function BringRaidMobs(center, anchorPos)
+	local enemies = workspace:FindFirstChild("Enemies")
+	if not enemies then return end
+	if CONFIG.UseUnsafeSimulationRadius and type(sethiddenproperty) == "function" then
+		pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 2000)
+	end
+	local brought = 0
+	for _, mob in ipairs(enemies:GetChildren()) do
+		if brought >= 6 then break end
+		local root = mob:FindFirstChild("HumanoidRootPart")
+		local hum = mob:FindFirstChildOfClass("Humanoid")
+		if RaidTargetValid(mob, root, hum, center) and (root.Position - anchorPos).Magnitude <= 250 then
+			local canMove = CONFIG.UseUnsafeSimulationRadius
+			if not canMove then
+				if type(isnetworkowner) == "function" then
+					local okOwn, owned = pcall(isnetworkowner, root)
+					canMove = okOwn and owned == true
+				else
+					local okAge, age = pcall(function() return root.ReceiveAge end)
+					canMove = okAge and age == 0
+				end
+			end
+			if canMove then
+				root.CFrame = CFrame.new(anchorPos)
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+				root.CanCollide = false
+				brought += 1
+			end
+		end
+	end
+end
+
+local function TryRaidKillAura(mob, targetHum)
+	if not (CONFIG.RaidKillAura and CONFIG.UseUnsafeSimulationRadius) then return end
+	pcall(function()
+		if mob and mob.Parent and targetHum and targetHum.Health > 0 then
+			targetHum:ChangeState(15)
+			if type(sethiddenproperty) == "function" then
+				sethiddenproperty(LocalPlayer, "SimulationRadius", 2000)
+			end
+		end
+	end)
+end
+
 local function FightRaid(chipName, spawnPos, resume)
 	local deadline = tick() + 900
 	local index, center = 1, nil
 	local nextCheck = 0
+	local nextBring = 0
 	local timerLost, emptySince, missingSince, characterLost
 	local nextWaitLog, reachedFinal, closeRange = 0, false, false
 	local focus, lastHp, progressAt
@@ -1852,6 +2001,13 @@ local function FightRaid(chipName, spawnPos, resume)
 	local recovering = false
 	local nextAttack = 0
 	local step = "5/6 Đang Raid"
+	if CONFIG.AutoBuso then
+		local busoOn = EnsureBusoHaki(true)
+		AddLog("Buso Haki: " .. (busoOn and "ĐÃ BẬT" or "chưa bật được (sẽ thử lại)"))
+	end
+	if CONFIG.RaidKillAura and not CONFIG.UseUnsafeSimulationRadius then
+		AddLog("Kill Aura đảo 4-5 đang tắt (UseUnsafeSimulationRadius = false để tránh văng)")
+	end
 	local function low(hum)
 		return hum.MaxHealth > 0 and hum.Health <= hum.MaxHealth * 0.35
 	end
@@ -2009,16 +2165,25 @@ local function FightRaid(chipName, spawnPos, resume)
 			continue
 		end
 		SetStatus(step, tag .. " | " .. mob.Name .. " | HP " .. math.ceil(lastHp), "info")
+		EnsureBusoHaki(false)
+		if tick() >= nextBring then
+			nextBring = tick() + 0.25
+			BringRaidMobs(center, start)
+		end
+		if index > 3 then
+			TryRaidKillAura(mob, targetHum)
+		end
 		if tick() >= nextAttack then
-			nextAttack = tick() + 0.2
+			nextAttack = tick() + 0.12
 			local tool = EquipByToolTip(CONFIG.WeaponType)
-			if tool and tool.Enabled and tool.Parent == LocalPlayer.Character then
-				local ok = pcall(function()
-					tool:Activate()
-					task.wait(0.05)
-					tool:Deactivate()
-				end)
-				if not ok then SetStatus(step, tag .. " | Không kích hoạt được vũ khí", "warn") end
+			if tool and tool.Parent == LocalPlayer.Character then
+				local hitOk = FastHitTarget(hrp, mob, root)
+				if not hitOk and tool.Enabled then
+					local ok = pcall(function()
+						tool:Activate()
+					end)
+					if not ok then SetStatus(step, tag .. " | Không kích hoạt được vũ khí", "warn") end
+				end
 			elseif not tool then
 				SetStatus(step, tag .. " | Thiếu vũ khí: " .. CONFIG.WeaponType, "warn")
 			end
@@ -2862,6 +3027,9 @@ math.randomseed(os.time())
 task.spawn(function()
 	while not stopRequested do
 		UpdateUIStats(#GetPhysicalFruitsInBag())
+		if CONFIG.AutoBuso and IsMarine() then
+			EnsureBusoHaki(false)
+		end
 		task.wait(1)
 	end
 end)
@@ -2877,6 +3045,10 @@ local function Main()
 		AddLog(detail)
 		SendTelegram("⚠️ " .. detail)
 		return
+	end
+	if CONFIG.AutoBuso then
+		local busoOn = EnsureBusoHaki(true)
+		AddLog("Haki Vũ Trang (Buso): " .. (busoOn and "BẬT" or "chưa bật được (có thể chưa mua hoặc đang tải)"))
 	end
 
 	if IsRaidTimerActive() then
