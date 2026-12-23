@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="64" viewBox="0 0 1200 64" role="img" aria-label="Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid.">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a78bfa"/>
+      <stop offset="0.5" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#4ade80"/>
+    </linearGradient>
+  </defs>
+  <text x="600" y="42" text-anchor="middle" font-family="'Be Vietnam Pro','Segoe UI',Arial,sans-serif" font-size="33" font-weight="700" fill="url(#g)">Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid.</text>
+</svg>

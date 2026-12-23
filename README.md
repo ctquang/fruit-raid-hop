@@ -2,7 +2,7 @@
 
 <img src="assets/banner.svg" alt="Fruit Raid Hop" width="100%">
 
-**Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid.**
+<img src="assets/tagline.svg" alt="Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid." width="760">
 
 </div>
 
