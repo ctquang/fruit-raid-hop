@@ -61,7 +61,7 @@ Set qua `getgenv().FRUIT_CFG` như trên, khỏi sửa file:
 **Changelog:** · mới nhất 23/12/2026
 
 ```
-+ PC1.18 — Giữ vị trí khi vào Raid, giữ danh sách server qua các lần hop
++ PC1.18 — Fix trôi vị trí khi vào Raid, fix mất danh sách server sau khi hop
 + PC1.16 — Portal C ổn định hơn (mastery, input, điểm đến)
 + PC1.14 — Khởi động, chọn server nhanh hơn, UI nhẹ hơn
 + PC1.13 — RemoteRaid: mua chip + bấm Raid từ xa
