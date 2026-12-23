@@ -2,13 +2,6 @@
 
 <img src="assets/banner.svg" alt="Fruit Raid Hop" width="100%">
 
-<br>
-
-![PC](https://img.shields.io/badge/PC-PC1.16-22c55e?style=flat-square)
-![FH](https://img.shields.io/badge/FH-FH1.0-8b5cf6?style=flat-square)
-![Sea](https://img.shields.io/badge/Blox%20Fruits-Sea%201--3-0ea5e9?style=flat-square)
-![Lua](https://img.shields.io/badge/Lua-standalone-f59e0b?style=flat-square)
-
 **Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid.**
 
 </div>
