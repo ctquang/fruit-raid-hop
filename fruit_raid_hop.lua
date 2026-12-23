@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.16"
+local SCRIPT_VERSION = "PC1.18"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -527,7 +527,7 @@ end
 
 local function LoadVisitedServers()
 	local map = {}
-	if not (isfile and readfile and isfile(VISITED_FILE)) then
+	if not readfile then
 		return map
 	end
 	local ok, decoded = pcall(function()
@@ -550,8 +550,10 @@ local function MarkServerVisited(jobId, map)
 	end
 	map[jobId] = os.time()
 	if writefile then
-		EnsureDataFolder()
-		pcall(writefile, VISITED_FILE, HttpService:JSONEncode(map))
+		pcall(function()
+			EnsureDataFolder()
+			writefile(VISITED_FILE, HttpService:JSONEncode(map))
+		end)
 	end
 end
 
@@ -656,6 +658,9 @@ local currentTween = nil
 local isTweening   = false
 local isHovering   = false -- Giu BodyClip/NoClip khi lo lung danh Raid, khong bi rot giua tick
 local inRaidActive = false -- Khong dung cong Sea 3 khi dang o trong dao Raid
+-- Entry hold is passive: no position writes, no collision changes, no old tween.
+local raidEntryHold = false
+local raidLabRoute = nil
 local noclipParts  = {}
 local charConns    = {}
 
@@ -701,10 +706,12 @@ TrackConn(RunService.Heartbeat:Connect(function()
 	local hrp  = char and char:FindFirstChild("HumanoidRootPart")
 	local hum  = char and char:FindFirstChildOfClass("Humanoid")
 	if not (hrp and hum and hum.Health > 0) then
+		local clip = hrp and hrp:FindFirstChild("FruitRaidBodyClip")
+		if clip then clip:Destroy() end
 		return
 	end
 
-	if isTweening or isHovering then
+	if isTweening or isHovering or raidEntryHold then
 		local bc = hrp:FindFirstChild("FruitRaidBodyClip")
 		if not bc then
 			bc = Instance.new("BodyVelocity")
@@ -714,6 +721,11 @@ TrackConn(RunService.Heartbeat:Connect(function()
 			bc.Parent = hrp
 		end
 		if isTweening then
+			-- A server relocation can arrive between two 120 ms movement checks.
+			if raidLabRoute and (raidLabRoute.jumped or (hrp.Position - TpGhost.Position).Magnitude > 300) then
+				raidLabRoute.jumped = true
+				return
+			end
 			hrp.CFrame = CFrame.new(TpGhost.Position) * hrp.CFrame.Rotation
 			hrp.AssemblyLinearVelocity = Vector3.zero
 		end
@@ -729,6 +741,7 @@ local function StopTween(keepHover)
 	isTweening = false
 	if not keepHover then
 		isHovering = false
+		raidEntryHold = false
 	end
 	if currentTween then
 		pcall(function()
@@ -743,6 +756,12 @@ local function StopTween(keepHover)
 			end
 		end
 	end
+end
+
+local function HoldRaidEntry()
+	if raidEntryHold and not isTweening and not isHovering then return end
+	StopTween(false)
+	raidEntryHold = true
 end
 
 local function IsCharacterAlive()
@@ -1015,7 +1034,7 @@ local PORTAL_GATEWAY_POINTS = {
 
 local portalReadyAt = 0
 local function WarpAllowed()
-	if not CONFIG.UsePortalC or stopRequested or inRaidActive or isHovering then
+	if not CONFIG.UsePortalC or stopRequested or inRaidActive or isHovering or raidEntryHold then
 		return false
 	end
 	if not PORTAL_GATEWAY_POINTS[CURRENT_SEA] then
@@ -1978,14 +1997,11 @@ local function RaidEnemy(center, playerPos, skip, untilTime)
 end
 
 local function ResumeAnchor(origin)
-	local best, idx, distance = nil, 0, 2000
+	local best, idx, distance = nil, 0, 380
 	for i = 1, 5 do
 		local point = RaidMarker(i, origin, distance)
 		if point then
-			local d = (point - origin).Magnitude
-			if d <= 380 or RaidEnemy(point, point, nil, 0) then
-				best, idx, distance = point, i, d
-			end
+			best, idx, distance = point, i, (point - origin).Magnitude
 		end
 	end
 	return best, idx
@@ -2137,7 +2153,8 @@ local function TryRaidKillAura(mob, targetHum)
 	end)
 end
 
-local function FightRaid(chipName, spawnPos, resume)
+local function FightRaid(chipName, resume)
+	HoldRaidEntry()
 	local deadline = tick() + 900
 	local index, center = 1, nil
 	local nextCheck = 0
@@ -2192,7 +2209,11 @@ local function FightRaid(chipName, spawnPos, resume)
 		if index == 5 and center and (hrp.Position - center).Magnitude <= 360 then reachedFinal = true end
 		local active, timerKnown = IsRaidTimerActive()
 		if not active then
-			if not timerLost then StopTween(false) end
+			if not center then
+				HoldRaidEntry()
+			elseif not timerLost then
+				StopTween(false)
+			end
 			timerLost = timerLost or tick()
 			if tick() - timerLost >= 8 then
 				if reachedFinal and timerKnown then
@@ -2205,35 +2226,21 @@ local function FightRaid(chipName, spawnPos, resume)
 		end
 		timerLost = nil
 		if not center then
-			-- Do not lock onto a distant marker while waiting for the raid teleport.
-			local origin = spawnPos or hrp.Position
+			-- The timer, stream and actual teleport can arrive in any order.
+			-- Re-sample the live root, never the lab or an intermediate spawn.
+			HoldRaidEntry()
 			if resume then
-				center, index = ResumeAnchor(origin)
+				center, index = ResumeAnchor(hrp.Position)
 			else
-				center = RaidMarker(1, origin, 380)
-			end
-			if not center and missingSince and tick() - missingSince >= 1.5 then
-				local nearby = RaidEnemy(origin, origin, nil, 0)
-				local distant = RaidMarker(1, origin, 2000)
-				if not distant and not resume and tick() - missingSince >= 2.5 then
-					distant = RaidMarker(1, origin, 20000)
-				end
-				if not resume and distant and RaidEnemy(distant, distant, nil, 0) and not nearby then
-					center = distant
-				elseif not resume and distant and tick() - missingSince >= 2.5 and not nearby then
-					center = distant
-					AddLog("Đảo 1 ở xa (" .. math.floor((hrp.Position - distant).Magnitude) .. "m), đang bay tới")
-				elseif nearby and spawnPos then
-					center = origin
-					AddLog("Đảo 1: tạm neo tại điểm xuất hiện có NPC")
-				end
+				center = RaidMarker(1, hrp.Position, 380)
 			end
 			if not center then
 				missingSince = missingSince or tick()
-				if tick() - missingSince > 30 then return false, "RAID_NO_ISLAND_1" end
-				SetStatus(step, "Chờ tải Đảo 1, không đuổi NPC ngoài Raid", "warn")
+				if tick() - missingSince >= 30 then return false, "RAID_NO_NEARBY_ISLAND" end
+				SetStatus(step, "Giữ vị trí, chờ tải đảo Raid gần nhân vật...", "info")
 				continue
 			end
+			raidEntryHold = false
 			AddLog("Đã xác định Đảo " .. index .. " | cách " .. math.floor((hrp.Position - center).Magnitude))
 		end
 
@@ -2357,24 +2364,53 @@ local function HasAnyProtectedRareFruitInBag()
 	return false
 end
 
--- Stay on the summon pad. Do not chase the physical button after the raid starts.
-local function WaitForRaidStart(entryCF, chipName)
+-- Once the chip disappears or the server moves the character, never route back
+-- to the lab. A missing timer during streaming is not a failed summon.
+local function RaidTransition(origin)
+	if IsRaidTimerActive() or not HasChip() then return true end
+	local alive, _, root = IsCharacterAlive()
+	return not alive or (origin and (root.Position - origin).Magnitude > 300)
+end
+
+local function ApproachRaidLab(entryCF, timeout, status, allowPortal)
+	local route = {jumped = false}
+	raidLabRoute = route
+	local function cancel()
+		return route.jumped or RaidTransition(nil)
+	end
+	local ok, reached = pcall(MoveToCFrame, entryCF, 8, timeout, cancel, status, allowPortal, allowPortal)
+	raidLabRoute = nil
+	if not ok then error(reached) end
+	if not stopRequested and cancel() then
+		HoldRaidEntry()
+		return true
+	end
+	return false
+end
+
+local function WaitForRaidStart(entryCF, chipName, pending)
 	local deadline, nextPress = tick() + 45, 0
 	local presses, reason = 0, "Chờ phòng RaidSummon2"
-	local previous
+	local previous, pressOrigin
 	while not stopRequested and tick() < deadline do
 		if IsRaidTimerActive() then return true end
-		local alive, _, hrp = IsCharacterAlive()
+		local alive, _, hrp, hum = IsCharacterAlive()
+		if hum and hum.Health <= 0 then return false, "RAID_DEAD" end
 		local distance = alive and (hrp.Position - entryCF.Position).Magnitude or math.huge
-		if not alive then
+		if not pending and (not HasChip() or (pressOrigin and RaidTransition(pressOrigin))) then
+			pending = true
+		end
+		if pending then
+			HoldRaidEntry()
+			reason = "Đã nhận tín hiệu chuyển Raid, chờ đồng hồ"
+		elseif not alive then
 			reason = "Chờ nhân vật"
-		elseif (presses > 0 and distance > 2000) or not HasChip() then
-			reason = "Đang chờ chuyển vào Raid và tải đồng hồ"
-		elseif distance > 10 then
+		elseif distance > 10 and presses == 0 then
 			reason = "Về đúng vị trí triệu hồi"
-			MoveToCFrame(entryCF, 8, math.min(12, deadline - tick()), function()
-				return IsRaidTimerActive() or not HasChip()
-			end, nil, false)
+			pending = ApproachRaidLab(entryCF, math.min(12, deadline - tick()), nil, false)
+		elseif distance > 10 then
+			HoldRaidEntry()
+			reason = "Đã bấm triệu hồi, chờ game chuyển đảo"
 		elseif type(fireclickdetector) ~= "function" then
 			reason = "Hãy bấm nút bắt đầu Raid bằng tay"
 		elseif tick() >= nextPress then
@@ -2383,6 +2419,8 @@ local function WaitForRaidStart(entryCF, chipName)
 			local main = btn and btn:FindFirstChild("Main")
 			local cd = main and main:FindFirstChildOfClass("ClickDetector")
 			if cd then
+				pressOrigin = hrp.Position
+				HoldRaidEntry()
 				presses += 1
 				nextPress = tick() + 15
 				local ok = pcall(fireclickdetector, cd)
@@ -2396,7 +2434,7 @@ local function WaitForRaidStart(entryCF, chipName)
 			AddLog(reason)
 			previous = reason
 		end
-		task.wait(0.25)
+		task.wait(0.1)
 	end
 	return false, stopRequested and "STOPPED" or reason
 end
@@ -2444,9 +2482,11 @@ local function TryStartRaidRemote(chipName)
 		task.wait(0.25)
 	end
 
-	local deadline = tick() + 10
+	local deadline = tick() + 12
 	local presses = 0
 	while not stopRequested and not IsRaidTimerActive() and tick() < deadline do
+		if RaidTransition(preRaidPos) then break end
+		HoldRaidEntry()
 		presses += 1
 		SetStatus("5/6 Raid từ xa", string.format("Bấm nút Raid %s từ xa (%d/3)...", chipName, presses), "info")
 		local ok = pcall(fireclickdetector, cd, 0)
@@ -2454,19 +2494,26 @@ local function TryStartRaidRemote(chipName)
 			ok = pcall(fireclickdetector, cd)
 		end
 		AddLog(string.format("Remote fireclickdetector #%d -> %s", presses, ok and "OK" or "ERR"))
-		local waitEnd = math.min(deadline, tick() + 2.5)
-		while not stopRequested and not IsRaidTimerActive() and tick() < waitEnd do
-			task.wait(0.2)
+		local waitEnd = presses == 3 and deadline or math.min(deadline, tick() + 2.5)
+		while not stopRequested and tick() < waitEnd and not RaidTransition(preRaidPos) do
+			task.wait(0.1)
 		end
 		if presses >= 3 then break end
 	end
 
+	if stopRequested then return false, "STOPPED" end
 	if IsRaidTimerActive() then
 		AddLog("Raid từ xa thành công!")
-		return true, "REMOTE_OK", preRaidPos
+		return true, "REMOTE_OK"
 	end
-	AddLog("Raid từ xa không bắt đầu (có thể bị chặn khoảng cách), chuyển sang bay")
-	return false, "REMOTE_BLOCKED", nil
+	if RaidTransition(preRaidPos) then
+		HoldRaidEntry()
+		AddLog("Đang chuyển vào Raid, không bay ngược về phòng")
+		return false, "PENDING"
+	end
+	StopTween(false)
+	AddLog("Chip vẫn còn, chưa thấy dịch chuyển, chuyển sang phòng Raid")
+	return false, "REMOTE_BLOCKED"
 end
 
 local function RunRaidWithFruit(fruitEntry)
@@ -2550,24 +2597,22 @@ local function RunRaidWithFruit(fruitEntry)
 		return false, "BUY_CHIP_FAILED"
 	end
 
-	-- 2. Thu bam nut Raid tu xa; neu khong duoc thi bay toi phong Summon nhu cu
-	local started, startReason, preRaidPos = IsRaidTimerActive(), "ALREADY_ACTIVE", nil
+	-- Do not overlap the lab fallback with a pending transfer.
+	local started, startReason = IsRaidTimerActive(), "ALREADY_ACTIVE"
 	if not started and CONFIG.RemoteRaid then
-		local remoteOk, _, remotePrePos = TryStartRaidRemote(chipName)
-		if stopRequested then return false, "STOPPED" end
-		if remoteOk then
-			started, startReason, preRaidPos = true, "REMOTE_OK", remotePrePos
+		started, startReason = TryStartRaidRemote(chipName)
+	end
+	if not started and not stopRequested then
+		local pending = startReason == "PENDING" or RaidTransition(nil)
+		if not pending then
+			pending = ApproachRaidLab(entryCF, 60, {step = "5/6 Vào Raid", label = "Bay vào phòng Summon"}, true)
 		end
+		local remote = startReason == "PENDING"
+		started, startReason = WaitForRaidStart(entryCF, chipName, pending)
+		if started and remote then startReason = "REMOTE_OK" end
 	end
-
-	if not started then
-		MoveToCFrame(entryCF, 8, 60, IsRaidTimerActive, { step = "5/6 Vào Raid", label = "Bay vào phòng Summon" }, true, true)
-		if stopRequested then return false, "STOPPED" end
-		local alivePre, _, hrpPre = IsCharacterAlive()
-		preRaidPos = alivePre and hrpPre.Position or nil
-		started, startReason = WaitForRaidStart(entryCF, chipName)
-	end
-	if not started then
+	if not started or stopRequested then
+		StopTween(false)
 		if stopRequested then return false, "STOPPED" end
 		SetStatus("TẠM DỪNG (Raid)", startReason, "err")
 		AddLog("Raid chưa bắt đầu: " .. startReason)
@@ -2576,30 +2621,12 @@ local function RunRaidWithFruit(fruitEntry)
 	end
 
 	inRaidActive = true
-	StopTween(false)
-	local spawnPos = nil
-	if preRaidPos then
-		local waitTp = tick() + 3
-		while tick() < waitTp and not stopRequested do
-			local okA, _, rHrp = IsCharacterAlive()
-			if okA and (rHrp.Position - preRaidPos).Magnitude > 300 then
-				spawnPos = rHrp.Position
-				break
-			end
-			task.wait(0.2)
-		end
-	end
-	if not spawnPos then
-		local _, _, raidRoot = IsCharacterAlive()
-		if raidRoot and (raidRoot.Position - entryCF.Position).Magnitude > 2000 and (not preRaidPos or (raidRoot.Position - preRaidPos).Magnitude > 300) then
-			spawnPos = raidRoot.Position
-		end
-	end
+	HoldRaidEntry()
 	AddLog("Bắt đầu Raid " .. chipName .. " (" .. fruitEntry.Name .. (startReason == "REMOTE_OK" and " | từ xa" or "") .. ")")
 	task.spawn(SendTelegram, string.format("⚔️ Da bat dau Raid [%s]%s bang trai trung: %s", chipName, startReason == "REMOTE_OK" and " (tu xa)" or "", fruitEntry.Name))
 
 	-- 3. Danh qua 5 dao cho toi khi het Raid
-	local ok, finished, reason = pcall(FightRaid, chipName, spawnPos)
+	local ok, finished, reason = pcall(FightRaid, chipName, false)
 	inRaidActive = false
 	StopTween(false)
 	if not ok then error(finished) end
@@ -2717,10 +2744,16 @@ if not ok then warn("[FRH] Reload: " .. tostring(err)) end
 	return true
 end
 
+local function ValidJobId(value)
+	if type(value) ~= "string" or #value ~= 36 then return nil end
+	if not value:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then return nil end
+	return value:lower()
+end
+
 -- One filter for both discovery and final selection. Unknown counts are
 -- usable, but never trigger an early stop.
 local function ServerFit(id, info, visited, blocked, maxPlayers, now)
-	if id == "" or id == game.JobId or visited[id] or (blocked[id] or 0) > now then return nil end
+	if id == "" or id == game.JobId:lower() or info.IsFull == true or info.full == true or visited[id] or (blocked[id] or 0) > now then return nil end
 	local n = tonumber(info.Count or info.playing)
 	local cap = tonumber(info.Max or info.maxPlayers) or maxPlayers
 	if cap <= 0 or (n and (n < 0 or n >= cap)) then return nil end
@@ -2762,8 +2795,10 @@ local function FetchServerList(visited, blocked, maxPlayers)
 		local now = started -- stable eligibility for duplicate IDs
 		for jobId, info in pairs(res) do
 			diag.raw += 1
-			local id = tostring(jobId)
 			if type(info) ~= "table" then continue end
+			if info.placeId and tonumber(info.placeId) ~= game.PlaceId then continue end
+			local id = ValidJobId(jobId) or ValidJobId(info.id) or ValidJobId(info.JobId)
+			if not id then continue end
 			local old = servers[id]
 			if old and ServerFit(id, old, visited, blocked, maxPlayers, now) == "preferred" then ready -= 1 end
 			servers[id] = info
@@ -2772,12 +2807,13 @@ local function FetchServerList(visited, blocked, maxPlayers)
 	end
 	while not stopRequested and tick() < deadline do
 		if ready >= 3 or (ready > 0 and pending == 0) then break end
-		if page > 20 and pending == 0 then break end
+		if page > 4 and pending == 0 then break end
+		if diag.raw == 0 and (diag.ok + diag.fail) >= 2 then break end
 		if pending == 0 and browserInFlight >= 3 then break end
-		if ready == 0 and browserInFlight < 3 and page <= 20 and tick() >= nextAt then
+		if ready == 0 and browserInFlight < 3 and page <= 4 and tick() >= nextAt then
 			pending += 1
 			browserInFlight += 1
-			nextAt = tick() + 0.1
+			nextAt = tick() + 0.2
 			task.spawn(fetch, page)
 			page += 1
 		end
@@ -2791,104 +2827,53 @@ local function FetchServerList(visited, blocked, maxPlayers)
 	return sb, servers, diag
 end
 
-local function FetchRobloxServerPage(sortOrder, cursor)
-	local url = string.format(
-		"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100%s",
-		game.PlaceId,
-		sortOrder,
-		cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
-	)
-	local body, errInfo = nil, nil
-
-	if httpRequest then
-		local ok, res = pcall(function()
-			return httpRequest({ Url = url, Method = "GET" })
-		end)
-		if ok and type(res) == "table" then
-			if res.StatusCode == 200 or res.StatusCode == nil then
-				body = res.Body
-			else
-				errInfo = "HTTP " .. tostring(res.StatusCode)
-			end
-		elseif ok and type(res) == "string" then
-			body = res
-		else
-			errInfo = tostring(res):sub(1, 40)
+-- Public API: one page per refill. Never retry a throttled request with another transport.
+local function RetrySeconds(headers)
+	if type(headers) ~= "table" then return 0 end
+	for key, value in pairs(headers) do
+		if tostring(key):lower() ~= "retry-after" then continue end
+		local s = tostring(value)
+		local seconds = tonumber(s)
+		if seconds and seconds >= 0 and seconds < math.huge then return math.ceil(seconds) end
+		local day, mon, year, h, m, sec = s:match("(%d+) (%a+) (%d+) (%d+):(%d+):(%d+) GMT")
+		if not mon then return 0 end
+		local month = table.find({"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"}, mon)
+		if month then
+			local ok, date = pcall(function()
+				return DateTime.fromUniversalTime(tonumber(year), month, tonumber(day), tonumber(h), tonumber(m), tonumber(sec))
+			end)
+			if ok then return math.max(0, date.UnixTimestamp - os.time()) end
 		end
 	end
-
-	if not body and not (errInfo == "HTTP 429") then
-		local ok, res = pcall(function()
-			return game:HttpGet(url)
-		end)
-		if ok and type(res) == "string" then
-			body = res
-		else
-			errInfo = errInfo or tostring(res):sub(1, 40)
-		end
-	end
-
-	if not body then
-		return nil, nil, errInfo or "no body"
-	end
-
-	local okDec, decoded = pcall(function()
-		return HttpService:JSONDecode(body)
-	end)
-	if not (okDec and type(decoded) == "table" and type(decoded.data) == "table") then
-		return nil, nil, "bad json"
-	end
-
-	return decoded.data, (type(decoded.nextPageCursor) == "string" and decoded.nextPageCursor ~= "" and decoded.nextPageCursor or nil), nil
+	return 0
 end
 
-local function FetchRobloxPublicServers(visited, blocked, maxPlayers)
-	local servers = {}
-	local targetCount = 0
-	local lastErr = nil
-
-	-- Quet ca Asc (it nguoi) va Desc (dong nguoi) de gom server trong khoang MinPlayers..MaxPlayers
-	-- thay vi chi lay trang 1 Desc (toan 11/12) hoac trang 1 Asc (toan 1/12)
-	local orders = { "Asc", "Desc" }
-	for _, order in ipairs(orders) do
-		local cursor = nil
-		local maxPages = (order == "Asc") and 3 or 2
-		for page = 1, maxPages do
-			if stopRequested then
-				break
-			end
-			local data, nextCursor, err = FetchRobloxServerPage(order, cursor)
-			if stopRequested then return servers, nil end
-			if err then
-				lastErr = err
-				if err == "HTTP 429" then
-					return servers, lastErr
-				end
-				break
-			end
-			for _, item in ipairs(data or {}) do
-				if type(item) == "table" and type(item.id) == "string" and not servers[item.id] then
-					local playing = tonumber(item.playing)
-					servers[item.id] = {
-						Count = playing,
-						Max   = tonumber(item.maxPlayers),
-					}
-					if ServerFit(item.id, servers[item.id], visited, blocked, maxPlayers, tick()) == "preferred" then
-						targetCount += 1
-					end
-				end
-			end
-			if targetCount >= 3 then return servers, nil end
-			if not nextCursor or cursor == nextCursor or page == maxPages then break end
-			cursor = nextCursor
-			task.wait(0.25)
-		end
+local function FetchRobloxServerPage(order, cursor)
+	local url = string.format(
+		"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100%s",
+		game.PlaceId, order, cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+	)
+	local ok, res = pcall(function()
+		if httpRequest then return httpRequest({Url = url, Method = "GET"}) end
+		return game:HttpGet(url)
+	end)
+	local status, retry
+	if ok and type(res) == "table" then
+		status = tonumber(res.StatusCode or res.Status)
+		retry = RetrySeconds(res.Headers or res.headers)
+		res = res.Body
 	end
-
-	if next(servers) == nil then
-		return {}, lastErr or "no servers"
+	local message = type(res) == "string" and res:sub(1, 180):lower() or ""
+	if status == 429 or (not status and (not ok or not message:match("^%s*[%[{]")) and (message:find("%f[%d]429%f[%D]") or message:find("too many requests", 1, true))) then
+		return nil, nil, "HTTP 429", retry
 	end
-	return servers, nil
+	if status and status ~= 200 then return nil, nil, "HTTP " .. status, retry end
+	if not ok or type(res) ~= "string" or #res > 524288 then return nil, nil, "lỗi mạng" end
+	local parsed, page = pcall(function() return HttpService:JSONDecode(res) end)
+	if not parsed or type(page) ~= "table" or type(page.data) ~= "table" then return nil, nil, "JSON lỗi" end
+	local token = page.nextPageCursor
+	if type(token) ~= "string" or token == "" or token == cursor then token = nil end
+	return page.data, token
 end
 
 -- One outstanding request at a time. Never treat silence as success or failure.
@@ -2984,12 +2969,6 @@ local function BuildCandidates(servers, visited, maxPlayers, blocked)
 	return fallback
 end
 
-local function ValidJobId(value)
-	if type(value) ~= "string" or #value ~= 36 then return nil end
-	if not value:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then return nil end
-	return value:lower()
-end
-
 -- sv.lua fn3: preserve the reachable format checks only. 91 base64url
 -- characters encode 68 bytes; the last two padding bits must be zero.
 -- The supplied helper has no reachable JobId return for this format.
@@ -3016,7 +2995,7 @@ local function fn4(cache, value, explicitId, resolver)
 	return cached or nil
 end
 
--- One bounded JSON read per hop session. Never execute content received from the feed.
+-- One bounded JSON read per feed refresh. Never execute content received from the feed.
 local function FetchFruitReports()
 	if not CONFIG.UseFruitFeed then return {} end
 	local now = os.time()
@@ -3049,7 +3028,8 @@ local function FetchFruitReports()
 	if type(reply) == "table" then
 		local status = tonumber(reply.StatusCode or reply.Status)
 		if status and status ~= 200 then
-			return fallback("HTTP " .. status, (status == 403 or status == 429) and 600 or 60)
+			local base = (status == 403 or status == 429) and 600 or 60
+			return fallback("HTTP " .. status, math.max(base, RetrySeconds(reply.Headers or reply.headers)))
 		end
 		body = reply.Body
 	end
@@ -3103,6 +3083,189 @@ local function FruitCandidates(reports, visited, blocked, maxPlayers)
 	return choices
 end
 
+-- Persist only public server metadata, never code, fruit reports or user credentials.
+local POOL_FILE = CONFIG.DataFolder .. "/server_pool_v1.json"
+local POOL_TTL, POOL_LIMIT = 120, 40
+
+local function LoadPool()
+	local state = {rows = {}, apiAt = 0, strikes = 0, sbAt = 0, empty = 0, order = "Asc"}
+	local raw = env.FRHServerPool
+	if readfile then
+		local ok, data = pcall(readfile, POOL_FILE)
+		if ok and type(data) == "string" and #data <= 24576 then raw = data end
+	end
+	if type(raw) ~= "string" or #raw > 24576 then return state end
+	local ok, saved = pcall(function() return HttpService:JSONDecode(raw) end)
+	if not ok or type(saved) ~= "table" then return state end
+	local now = os.time()
+	-- Cooldown applies to the public source even after switching seas.
+	if type(saved.apiAt) == "number" and saved.apiAt > now then state.apiAt = saved.apiAt end
+	state.strikes = math.clamp(tonumber(saved.strikes) or 0, 0, 5)
+	if saved.place ~= game.PlaceId or type(saved.rows) ~= "table" then return state end
+	if saved.order == "Desc" then state.order = "Desc" end
+	local size = 0
+	for key, row in pairs(saved.rows) do
+		local id = ValidJobId(key)
+		if id and type(row) == "table" and type(row.at) == "number" and row.at <= now
+			and now - row.at < POOL_TTL and type(row.Count) == "number" and type(row.Max) == "number"
+			and row.Count >= 0 and row.Count < row.Max and row.Max <= 1000 then
+			state.rows[id] = {Count = row.Count, Max = row.Max, at = row.at}
+			size += 1
+			if size >= POOL_LIMIT then break end
+		end
+	end
+	return state
+end
+
+local function SavePool(state)
+	local ok, raw = pcall(function()
+		return HttpService:JSONEncode({place = game.PlaceId, rows = state.rows,
+			apiAt = state.apiAt, strikes = state.strikes, order = state.order})
+	end)
+	if not ok or type(raw) ~= "string" or #raw > 24576 then return end
+	env.FRHServerPool = raw
+	if writefile then
+		pcall(function()
+			EnsureDataFolder()
+			writefile(POOL_FILE, raw)
+		end)
+	end
+end
+
+local function PoolChoices(state, visited, blocked, cap)
+	local now = os.time()
+	for id, row in pairs(state.rows) do
+		if now - row.at >= POOL_TTL or row.at > now or not ServerFit(id, row, visited, blocked, cap, tick()) then
+			state.rows[id] = nil
+		end
+	end
+	return BuildCandidates(state.rows, visited, cap, blocked)
+end
+
+local function StoreBatch(state, servers, visited, blocked, cap)
+	-- Called only when the old pool is exhausted. Retain spare servers too.
+	local now, best, spare = os.time(), {}, {}
+	for key, info in pairs(servers) do
+		local id = ValidJobId(key)
+		if id and type(info) == "table" then
+			local kind, n = ServerFit(id, info, visited, blocked, cap, tick())
+			if kind and kind ~= "unknown" then
+				local list = kind == "preferred" and best or spare
+				table.insert(list, {id, n, tonumber(info.Max or info.maxPlayers) or cap})
+			end
+		end
+	end
+	local size = 0
+	for _, list in ipairs({best, spare}) do
+		for _, item in ipairs(list) do
+			state.rows[item[1]] = {Count = item[2], Max = item[3], at = now}
+			size += 1
+			if size >= POOL_LIMIT then return end
+		end
+	end
+end
+
+local function PublicBatch(state, cap)
+	if stopRequested then return {}, "dừng" end
+	local ticket = state.pending
+	if not ticket then
+		if os.time() < state.apiAt then return {}, "đang chờ" end
+		local order = state.order
+		ticket = {}
+		state.pending = ticket
+		task.spawn(function()
+			local ok, data, cursor, err, retry = pcall(FetchRobloxServerPage, order, state.cursor)
+			if not ok then data, err = nil, "lỗi API" end
+			local delay = math.max(10, CONFIG.HopRetryDelay, retry or 0)
+			if err == "HTTP 429" then
+				state.strikes = math.min(5, state.strikes + 1)
+				delay = math.max(delay, math.min(300, 30 * 2 ^ (state.strikes - 1))) + math.random(0, 3)
+			elseif not err then
+				state.strikes = 0
+			end
+			state.apiAt = os.time() + math.ceil(delay) + 1
+			ticket.data, ticket.err, ticket.done = data, err, true
+			if not err and cursor and not state.cursor then
+				state.cursor = cursor
+			else
+				state.cursor = nil
+				state.order = order == "Asc" and "Desc" or "Asc"
+			end
+		end)
+	end
+	local deadline = tick() + 6
+	while not ticket.done and not stopRequested and tick() < deadline do task.wait(0.1) end
+	if stopRequested then return {}, "dừng" end
+	if not ticket.done then return {}, "quá 6s" end
+	state.pending = nil
+	local servers = {}
+	for _, item in ipairs(ticket.data or {}) do
+		local id = type(item) == "table" and ValidJobId(item.id)
+		if id and item.full ~= true and item.IsFull ~= true then
+			servers[id] = {Count = tonumber(item.playing), Max = tonumber(item.maxPlayers) or cap}
+		end
+	end
+	return servers, ticket.err
+end
+
+local function DiscoverServers(state, visited, blocked, cap)
+	local choices = PoolChoices(state, visited, blocked, cap)
+	if #choices > 0 then return choices, "Dự phòng" end
+	local now = os.time()
+	-- Prefer unseen servers. Only reconsider older visits after a dry search.
+	local recent = {}
+	for id, ts in pairs(visited) do
+		if now - ts < 180 then recent[id] = ts end
+	end
+	local fallback = {}
+	if now >= state.sbAt then
+		SetStatus("6/6 Đổi server", "Đang tìm server còn chỗ...", "info")
+		local _, servers, diag = FetchServerList(visited, blocked, cap)
+		if stopRequested then return {}, "SB" end
+		choices = BuildCandidates(servers, visited, cap, blocked)
+		if #choices > 0 then
+			StoreBatch(state, servers, visited, blocked, cap)
+			return choices, "SB"
+		end
+		fallback = BuildCandidates(servers, recent, cap, blocked)
+		state.empty = math.min(3, state.empty + 1)
+		state.sbAt = os.time() + math.max(CONFIG.HopRetryDelay, 5 * 2 ^ (state.empty - 1))
+		if state.empty == 1 then AddLog("SB chưa có server mới | nhận " .. diag.raw) end
+	end
+	if (state.pending and state.pending.done) or (not state.pending and os.time() >= state.apiAt) then
+		SetStatus("6/6 Đổi server", "Đang lấy danh sách công khai...", "info")
+		local servers, err = PublicBatch(state, cap)
+		if stopRequested then return {}, "API" end
+		if err then AddLog("API Roblox: " .. err) end
+		StoreBatch(state, servers, visited, blocked, cap)
+		choices = BuildCandidates(servers, visited, cap, blocked)
+		if #choices > 0 then return choices, "API" end
+		SavePool(state)
+		if #fallback == 0 then fallback = BuildCandidates(servers, recent, cap, blocked) end
+	end
+	return fallback, "Đã ghé"
+end
+
+local function WaitForSource(state, feedAt)
+	local last
+	while not stopRequested do
+		local now = os.time()
+		if state.pending and state.pending.done then break end
+		local api = state.pending and math.huge or state.apiAt
+		local remain = math.ceil(math.min(state.sbAt, api, feedAt) - now)
+		if remain <= 0 then break end
+		if remain ~= last then
+			local why = state.pending and "API chưa phản hồi" or "Chưa có server còn chỗ"
+			if not state.pending and state.strikes > 0 then
+				why = "API 429: còn " .. math.ceil(api - now) .. "s"
+			end
+			SetStatus("6/6 Chờ server", why .. " • Thử lại sau " .. remain .. "s", "warn")
+			last = remain
+		end
+		task.wait(0.25)
+	end
+end
+
 local function HopToNextServer()
 	local visited = LoadVisitedServers()
 	MarkServerVisited(game.JobId, visited)
@@ -3112,58 +3275,29 @@ local function HopToNextServer()
 	local watch, blocked, failures = WatchHop(), {}, 0
 	local useDirect = false
 	local searchStarted = tick()
-	local reports = FetchFruitReports()
+	local state = LoadPool()
+	local reports = {}
+	local feedAt = CONFIG.UseFruitFeed and (tonumber(env.FRHFeedRetryAfter) or 0) or math.huge
 
 	while not stopRequested do
-		local sb
+		if game.JobId ~= originalJob or LocalPlayer.Parent ~= Players then return end
+		if os.time() >= feedAt then
+			reports = FetchFruitReports()
+			feedAt = math.max(os.time() + 60, tonumber(env.FRHFeedRetryAfter) or 0)
+		end
+		if stopRequested then return end
 		local source = "AllFruits"
 		local candidates = FruitCandidates(reports, visited, blocked, maxPlayers)
-		if #candidates > 0 then
-			sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
-		else
-			if next(reports) then
-				AddLog("AllFruits: không còn server phù hợp | hop thường")
-				reports = {}
-			end
-			SetStatus("6/6 Đổi server", "Đang lấy danh sách server...", "info")
-			local servers, diag
-			sb, servers, diag = FetchServerList(visited, blocked, maxPlayers)
-			if stopRequested then
-				return
-			end
-
-			source = "SB"
-			candidates = BuildCandidates(servers, visited, maxPlayers, blocked)
-
-			if #candidates == 0 and next(servers) ~= nil then
-				candidates = BuildCandidates(servers, {}, maxPlayers, blocked)
-			end
-
-			-- Fallback sang Roblox Public Servers API neu __ServerBrowser tra rong/loi
+		if #candidates == 0 then
+			candidates, source = DiscoverServers(state, visited, blocked, maxPlayers)
+			if stopRequested then return end
 			if #candidates == 0 then
-				local detail = diag.sampleErr or diag.sampleType or ("ok=" .. diag.ok .. ",raw=" .. diag.raw)
-				AddLog("SB trống (" .. tostring(detail) .. "), thử API Roblox")
-				local apiServers, apiErr = FetchRobloxPublicServers(visited, blocked, maxPlayers)
-				if stopRequested then
-					return
-				end
-				source = "API"
-				candidates = BuildCandidates(apiServers, visited, maxPlayers, blocked)
-				if #candidates == 0 and next(apiServers) ~= nil then
-					candidates = BuildCandidates(apiServers, {}, maxPlayers, blocked)
-				end
-				if #candidates == 0 then
-					local reason = apiErr or ("API raw=0")
-					SetStatus("6/6 Đổi server", "Không lấy được server (" .. tostring(reason) .. ")", "warn")
-					AddLog("API Roblox trống: " .. tostring(reason))
-					local pause = apiErr == "HTTP 429" and math.max(30, CONFIG.HopRetryDelay) or CONFIG.HopRetryDelay
-					local retryAt = tick() + pause
-					while not stopRequested and tick() < retryAt do task.wait(0.25) end
-					searchStarted = tick()
-					continue
-				end
+				WaitForSource(state, feedAt)
+				searchStarted = tick()
+				continue
 			end
 		end
+		local sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
 
 		local minSeen, maxSeen = math.huge, -1
 		for _, c in ipairs(candidates) do
@@ -3212,6 +3346,9 @@ local function HopToNextServer()
 			end
 			if stopRequested then return end
 
+			-- Consume the chosen row before teleport so a failure never loops back to it.
+			state.rows[target.JobId] = nil
+			SavePool(state)
 			MarkServerVisited(target.JobId, visited)
 
 			local countTxt = target.Count >= 0 and (tostring(target.Count) .. "/" .. maxPlayers) or "?"
@@ -3320,9 +3457,9 @@ local function Main()
 
 	if IsRaidTimerActive() then
 		inRaidActive = true
-		StopTween(false)
+		HoldRaidEntry()
 		AddLog(SCRIPT_VERSION .. ": tiếp tục Raid đang chạy, khóa Portal C")
-		local ok, finished, reason = pcall(FightRaid, "Tiếp tục", nil, true)
+		local ok, finished, reason = pcall(FightRaid, "Tiếp tục", true)
 		inRaidActive = false
 		StopTween(false)
 		if not ok then error(finished) end
