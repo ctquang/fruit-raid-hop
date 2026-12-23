@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.12"
+local SCRIPT_VERSION = "PC1.13"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -26,6 +26,7 @@ local CONFIG = {
 	WeaponType          = "Melee",               -- "Melee", "Sword", "Blox Fruit", "Gun"
 	FarmHeight          = 25,                    -- Do cao bay tren dau quai khi danh Raid
 	AutoBuso            = true,                  -- Tu bat Haki Vu Trang (Buso) khi vao game va trong Raid
+	RemoteRaid          = true,                  -- Thu mua chip + bam nut Raid tu xa; that bai moi bay toi phong Raid
 	RaidKillAura        = true,                  -- Kill Aura dao 4-5 (chi chay sethiddenproperty khi UseUnsafeSimulationRadius = true)
 
 	UseFruitFeed        = true,                  -- Uu tien bao cao AllFruits; false = hop nhu PC1.6
@@ -2120,8 +2121,14 @@ local function FightRaid(chipName, spawnPos, resume)
 			if not center and missingSince and tick() - missingSince >= 1.5 then
 				local nearby = RaidEnemy(origin, origin, nil, 0)
 				local distant = RaidMarker(1, origin, 2000)
+				if not distant and not resume and tick() - missingSince >= 2.5 then
+					distant = RaidMarker(1, origin, 20000)
+				end
 				if not resume and distant and RaidEnemy(distant, distant, nil, 0) and not nearby then
 					center = distant
+				elseif not resume and distant and tick() - missingSince >= 2.5 and not nearby then
+					center = distant
+					AddLog("Đảo 1 ở xa (" .. math.floor((hrp.Position - distant).Magnitude) .. "m), đang bay tới")
 				elseif nearby and spawnPos then
 					center = origin
 					AddLog("Đảo 1: tạm neo tại điểm xuất hiện có NPC")
@@ -2300,6 +2307,74 @@ local function WaitForRaidStart(entryCF, chipName)
 	return false, stopRequested and "STOPPED" or reason
 end
 
+local function BuyRaidChip(chipName, fruitEntry, maxTries, labelPrefix)
+	local tryBuy = 0
+	while not HasChip() and tryBuy < maxTries and not stopRequested do
+		tryBuy += 1
+		SetStatus("5/6 Mua chip Raid", string.format("%s %s (%d/%d)...", labelPrefix, chipName, tryBuy, maxTries), "info")
+		if tryBuy >= 2 and fruitEntry.Tool and fruitEntry.Tool.Parent == LocalPlayer.Backpack then
+			EquipByName(fruitEntry.Tool.Name)
+			task.wait(0.2)
+		end
+		local okBuy, buyRes = pcall(function()
+			return CommF_:InvokeServer("RaidsNpc", "Select", chipName)
+		end)
+		AddLog(string.format("RaidsNpc(%s) [%s] #%d -> %s", chipName, labelPrefix, tryBuy, tostring(okBuy and buyRes or buyRes):sub(1, 28)))
+		task.wait(0.8)
+	end
+	return HasChip() ~= nil
+end
+
+local function TryStartRaidRemote(chipName)
+	if not (CONFIG.RemoteRaid and HasChip()) then
+		return false, "SKIP", nil
+	end
+	if type(fireclickdetector) ~= "function" then
+		return false, "NO_FIRECLICKDETECTOR", nil
+	end
+	local _, model = GetRaidLabAndModel()
+	local btn = model and model:FindFirstChild("Button")
+	local main = btn and btn:FindFirstChild("Main")
+	local cd = main and main:FindFirstChildOfClass("ClickDetector")
+	if not cd then
+		AddLog("Raid từ xa: nút RaidSummon2 chưa tải về máy, chuyển sang bay")
+		return false, "NO_BUTTON", nil
+	end
+
+	local alive, _, hrp = IsCharacterAlive()
+	local preRaidPos = alive and hrp.Position or nil
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	local chip = bp and bp:FindFirstChild("Special Microchip")
+	if chip then
+		EquipByName(chip.Name)
+		task.wait(0.25)
+	end
+
+	local deadline = tick() + 10
+	local presses = 0
+	while not stopRequested and not IsRaidTimerActive() and tick() < deadline do
+		presses += 1
+		SetStatus("5/6 Raid từ xa", string.format("Bấm nút Raid %s từ xa (%d/3)...", chipName, presses), "info")
+		local ok = pcall(fireclickdetector, cd, 0)
+		if not ok then
+			ok = pcall(fireclickdetector, cd)
+		end
+		AddLog(string.format("Remote fireclickdetector #%d -> %s", presses, ok and "OK" or "ERR"))
+		local waitEnd = math.min(deadline, tick() + 2.5)
+		while not stopRequested and not IsRaidTimerActive() and tick() < waitEnd do
+			task.wait(0.2)
+		end
+		if presses >= 3 then break end
+	end
+
+	if IsRaidTimerActive() then
+		AddLog("Raid từ xa thành công!")
+		return true, "REMOTE_OK", preRaidPos
+	end
+	AddLog("Raid từ xa không bắt đầu (có thể bị chặn khoảng cách), chuyển sang bay")
+	return false, "REMOTE_BLOCKED", nil
+end
+
 local function RunRaidWithFruit(fruitEntry)
 	if stopRequested then
 		return false, "STOPPED"
@@ -2347,27 +2422,26 @@ local function RunRaidWithFruit(fruitEntry)
 		return false, "CHIP_PRICE_MISMATCH"
 	end
 
-	-- 1. Neu chua co chip thi mua bang trai trung
+	-- 1. Neu chua co chip: thu mua tu xa truoc (neu bat RemoteRaid), that bai moi bay toi phong Raid
+	if not HasChip() and CONFIG.RemoteRaid then
+		if BuyRaidChip(chipName, fruitEntry, 2, "Mua xa chip") then
+			AddLog("Đã mua chip " .. chipName .. " từ xa")
+		else
+			AddLog("Mua chip từ xa chưa được, bay tới phòng Raid")
+		end
+	end
+
 	if not HasChip() then
-		local reached = MoveToCFrame(entryCF, 8, 90, IsRaidTimerActive, { step = "5/6 Mua chip Raid", label = "Bay tới phòng Raid" }, true, true)
+		local reached = MoveToCFrame(entryCF, 8, 90, function()
+			return IsRaidTimerActive() or HasChip() ~= nil
+		end, { step = "5/6 Mua chip Raid", label = "Bay tới phòng Raid" }, true, true)
 		if stopRequested then return false, "STOPPED" end
-		if not reached then
+		if not reached and not HasChip() and not IsRaidTimerActive() then
 			SetStatus("TẠM DỪNG (Raid)", "Chưa tới phòng Raid, chưa đổi trái", "warn")
 			return false, "LAB_UNREACHABLE"
 		end
-		local tryBuy = 0
-		while not HasChip() and tryBuy < 5 and not stopRequested do
-			tryBuy += 1
-			SetStatus("5/6 Mua chip Raid", string.format("Thử đổi chip %s (%d/5)...", chipName, tryBuy), "info")
-			if tryBuy >= 2 and fruitEntry.Tool and fruitEntry.Tool.Parent == LocalPlayer.Backpack then
-				EquipByName(fruitEntry.Tool.Name)
-				task.wait(0.2)
-			end
-			local okBuy, buyRes = pcall(function()
-				return CommF_:InvokeServer("RaidsNpc", "Select", chipName)
-			end)
-			AddLog(string.format("RaidsNpc(%s) #%d -> %s", chipName, tryBuy, tostring(okBuy and buyRes or buyRes):sub(1, 28)))
-			task.wait(0.8)
+		if not HasChip() then
+			BuyRaidChip(chipName, fruitEntry, 5, "Thử đổi chip")
 		end
 	end
 
@@ -2382,11 +2456,23 @@ local function RunRaidWithFruit(fruitEntry)
 		return false, "BUY_CHIP_FAILED"
 	end
 
-	-- Approach the lab before summoning. Once on the pad, no more portal travel.
-	if not IsRaidTimerActive() then
-		MoveToCFrame(entryCF, 8, 60, IsRaidTimerActive, { step = "5/6 Vào Raid", label = "Bay vào phòng Summon" }, true, true)
+	-- 2. Thu bam nut Raid tu xa; neu khong duoc thi bay toi phong Summon nhu cu
+	local started, startReason, preRaidPos = IsRaidTimerActive(), "ALREADY_ACTIVE", nil
+	if not started and CONFIG.RemoteRaid then
+		local remoteOk, _, remotePrePos = TryStartRaidRemote(chipName)
+		if stopRequested then return false, "STOPPED" end
+		if remoteOk then
+			started, startReason, preRaidPos = true, "REMOTE_OK", remotePrePos
+		end
 	end
-	local started, startReason = WaitForRaidStart(entryCF, chipName)
+
+	if not started then
+		MoveToCFrame(entryCF, 8, 60, IsRaidTimerActive, { step = "5/6 Vào Raid", label = "Bay vào phòng Summon" }, true, true)
+		if stopRequested then return false, "STOPPED" end
+		local alivePre, _, hrpPre = IsCharacterAlive()
+		preRaidPos = alivePre and hrpPre.Position or nil
+		started, startReason = WaitForRaidStart(entryCF, chipName)
+	end
 	if not started then
 		if stopRequested then return false, "STOPPED" end
 		SetStatus("TẠM DỪNG (Raid)", startReason, "err")
@@ -2397,10 +2483,26 @@ local function RunRaidWithFruit(fruitEntry)
 
 	inRaidActive = true
 	StopTween(false)
-	local _, _, raidRoot = IsCharacterAlive()
-	local spawnPos = raidRoot and (raidRoot.Position - entryCF.Position).Magnitude > 2000 and raidRoot.Position or nil
-	AddLog("Bắt đầu Raid " .. chipName .. " (" .. fruitEntry.Name .. ")")
-	task.spawn(SendTelegram, string.format("⚔️ Da bat dau Raid [%s] bang trai trung: %s", chipName, fruitEntry.Name))
+	local spawnPos = nil
+	if preRaidPos then
+		local waitTp = tick() + 3
+		while tick() < waitTp and not stopRequested do
+			local okA, _, rHrp = IsCharacterAlive()
+			if okA and (rHrp.Position - preRaidPos).Magnitude > 300 then
+				spawnPos = rHrp.Position
+				break
+			end
+			task.wait(0.2)
+		end
+	end
+	if not spawnPos then
+		local _, _, raidRoot = IsCharacterAlive()
+		if raidRoot and (raidRoot.Position - entryCF.Position).Magnitude > 2000 and (not preRaidPos or (raidRoot.Position - preRaidPos).Magnitude > 300) then
+			spawnPos = raidRoot.Position
+		end
+	end
+	AddLog("Bắt đầu Raid " .. chipName .. " (" .. fruitEntry.Name .. (startReason == "REMOTE_OK" and " | từ xa" or "") .. ")")
+	task.spawn(SendTelegram, string.format("⚔️ Da bat dau Raid [%s]%s bang trai trung: %s", chipName, startReason == "REMOTE_OK" and " (tu xa)" or "", fruitEntry.Name))
 
 	-- 3. Danh qua 5 dao cho toi khi het Raid
 	local ok, finished, reason = pcall(FightRaid, chipName, spawnPos)
