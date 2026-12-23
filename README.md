@@ -58,14 +58,19 @@ Set qua `getgenv().FRUIT_CFG` như trên, khỏi sửa file:
 | `UsePortalC` | `true` | Dùng chiêu C Portal khi đi xa |
 | `MinPlayers` / `MaxPlayers` | `2` / `10` | Né server quá vắng hoặc gần đầy |
 
-## Mới nhất — 23/12/2026
+**Changelog:** · mới nhất 23/12/2026
 
 ```diff
-+ PC1.16 — sửa check mastery Portal C, input và điểm đến cho ổn định hơn
-+ PC1.14 — khởi động và chọn server nhanh hơn, UI nhẹ hơn
-+ PC1.13 — RemoteRaid: mua chip + bấm Raid từ xa, lỗi thì bay tới phòng như cũ
-+ PC1.12 — Portal C theo đúng bảng đảo Gateway
-+ PC1.11 — tự bật Buso, FastAttack nhiều mục tiêu, Kill Aura trong Raid
++ PC1.16 — PORTAL C ỔN ĐỊNH HƠN
++ Sửa check mastery Portal C, input và điểm đến cho ổn định hơn
++ PC1.14 — KHỞI ĐỘNG NHANH HƠN
++ Khởi động và chọn server nhanh hơn, UI nhẹ hơn
++ PC1.13 — REMOTERAID
++ Mua chip + bấm Raid từ xa, lỗi thì bay tới phòng như cũ
++ PC1.12 — PORTAL C CHUẨN GATEWAY
++ Portal C theo đúng bảng đảo Gateway
++ PC1.11 — BUSO + KILL AURA
++ Tự bật Buso, FastAttack nhiều mục tiêu, Kill Aura trong Raid
 ```
 
 ## Lưu ý nhỏ
