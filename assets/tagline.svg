@@ -6,5 +6,5 @@
       <stop offset="1" stop-color="#4ade80"/>
     </linearGradient>
   </defs>
-  <text x="600" y="42" text-anchor="middle" font-family="'Be Vietnam Pro','Segoe UI',Arial,sans-serif" font-size="33" font-weight="700" fill="url(#g)">Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid.</text>
+  <text x="600" y="42" text-anchor="middle" font-family="'Be Vietnam Pro','Segoe UI',Arial,sans-serif" font-size="33" textLength="1140" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="url(#g)">Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid.</text>
 </svg>
