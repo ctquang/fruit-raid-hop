@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.13"
+local SCRIPT_VERSION = "PC1.14"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -98,8 +98,7 @@ while not LocalPlayer do
 	LocalPlayer = Players.LocalPlayer
 end
 
-local Remotes = ReplicatedStorage:WaitForChild("Remotes")
-local CommF_  = Remotes:WaitForChild("CommF_")
+local CommF_ -- Resolve after the status UI is visible, with a bounded wait.
 
 local World1 = CURRENT_SEA == 1
 local World2 = CURRENT_SEA == 2
@@ -184,11 +183,17 @@ local function UpdateUIStats(bagCount)
 	if not UI.Gui then
 		return
 	end
-	local jobShort = (game.JobId ~= "" and game.JobId:sub(1, 8)) or "unknown"
-	local pCount = #Players:GetPlayers()
-	local pMax = Players.MaxPlayers or 12
-	UI.MetaLbl.Text = string.format("Server: %s (%d/%d) | Bay: %d | Túi: %d trái", jobShort, pCount, pMax, GetSafeTweenSpeed(), bagCount or 0)
-	UI.StatsLbl.Text = string.format("Đã cất: %d | Trùng: %d | Raid: %d | TG: %s", stats.stored, stats.dup, stats.raided, stats.tgText)
+	local pCount, pMax = #Players:GetPlayers(), Players.MaxPlayers or 12
+	local speed = GetSafeTweenSpeed()
+	if UI.players ~= pCount or UI.cap ~= pMax or UI.speed ~= speed or UI.bag ~= bagCount then
+		UI.players, UI.cap, UI.speed, UI.bag = pCount, pMax, speed, bagCount
+		local job = game.JobId ~= "" and game.JobId:sub(1, 8) or "—"
+		UI.MetaLbl.Text = string.format("%s   •   %d/%d người   •   Bay %d   •   Túi %d", job, pCount, pMax, speed, bagCount or 0)
+	end
+	if UI.stored ~= stats.stored or UI.dup ~= stats.dup or UI.raided ~= stats.raided or UI.tg ~= stats.tgText then
+		UI.stored, UI.dup, UI.raided, UI.tg = stats.stored, stats.dup, stats.raided, stats.tgText
+		UI.StatsLbl.Text = string.format("Cất %d   •   Trùng %d   •   Raid %d   •   TG: %s", stats.stored, stats.dup, stats.raided, stats.tgText)
+	end
 end
 
 local LOG_FILE = CONFIG.DataFolder .. "/last_log.txt"
@@ -227,14 +232,19 @@ local function AddLog(text)
 end
 
 local function SetStatus(stepText, detailText, level)
-	if UI.StepLbl then
-		UI.StepLbl.Text = tostring(stepText or "")
+	if not UI.StepLbl then return end
+	local step, detail = tostring(stepText or ""), tostring(detailText or "")
+	if UI.StepLbl.Text ~= step then
+		UI.StepLbl.Text = step
+		local n = tonumber(step:match("^([1-6])/6"))
+		if UI.Progress and n then UI.Progress.Size = UDim2.new(n / 6, 0, 1, 0) end
 	end
-	if UI.DetailLbl then
-		UI.DetailLbl.Text = tostring(detailText or "")
-	end
-	if UI.Dot then
-		UI.Dot.BackgroundColor3 = STATE_COLORS[level or "info"] or STATE_COLORS.info
+	if UI.DetailLbl.Text ~= detail then UI.DetailLbl.Text = detail end
+	local color = STATE_COLORS[level or "info"] or STATE_COLORS.info
+	if UI.Dot.BackgroundColor3 ~= color then
+		UI.Dot.BackgroundColor3 = color
+		UI.StepLbl.TextColor3 = color
+		if UI.Progress then UI.Progress.BackgroundColor3 = color end
 	end
 end
 
@@ -294,14 +304,28 @@ local function CreateStatusUI()
 		local frame = Instance.new("Frame")
 		frame.Name = "Main"
 		frame.Size = UDim2.new(0, 320, 0, 236)
-		frame.Position = UDim2.new(0, 16, 0, 84)
-		frame.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
-		frame.BackgroundTransparency = 0.08
+		frame.Position = UDim2.new(0, 10, 0, 64)
+		frame.BackgroundColor3 = Color3.fromRGB(15, 21, 32)
+		frame.BackgroundTransparency = 0.04
 		frame.BorderSizePixel = 0
 		frame.Active = true
 		frame.Draggable = true -- Keo tha bang chuot/cham tren hau het executor
 		frame.Parent = gui
 		MakeCorner(frame, 10)
+
+		local scale = Instance.new("UIScale")
+		scale.Parent = frame
+		local camera = workspace.CurrentCamera
+		if camera then
+			local function resize()
+				local v = camera.ViewportSize
+				if v.X > 20 and v.Y > 74 then
+					scale.Scale = math.min(1, (v.X - 20) / 320, (v.Y - 74) / 236)
+				end
+			end
+			resize()
+			TrackConn(camera:GetPropertyChangedSignal("ViewportSize"):Connect(resize))
+		end
 
 		local stroke = Instance.new("UIStroke")
 		stroke.Color = Color3.fromRGB(60, 72, 95)
@@ -314,6 +338,19 @@ local function CreateStatusUI()
 		header.BorderSizePixel = 0
 		header.Parent = frame
 		MakeCorner(header, 10)
+
+		local rail = Instance.new("Frame")
+		rail.Position = UDim2.new(0, 10, 1, 1)
+		rail.Size = UDim2.new(1, -20, 0, 2)
+		rail.BorderSizePixel = 0
+		rail.BackgroundColor3 = Color3.fromRGB(40, 51, 71)
+		rail.Parent = header
+		local progress = Instance.new("Frame")
+		progress.Size = UDim2.new(0, 0, 1, 0)
+		progress.BorderSizePixel = 0
+		progress.BackgroundColor3 = STATE_COLORS.info
+		progress.Parent = rail
+		UI.Progress = progress
 
 		local dot = Instance.new("Frame")
 		dot.Size = UDim2.new(0, 10, 0, 10)
@@ -380,11 +417,17 @@ local function CreateStatusUI()
 		MakeCorner(logBox, 6)
 
 		local logLbl = MakeLabel(logBox, UDim2.new(0, 7, 0, 5), UDim2.new(1, -14, 1, -10), 10, Color3.fromRGB(195, 203, 218), Enum.Font.Code, Enum.TextYAlignment.Top)
+		for _, label in ipairs({ stepLbl, metaLbl, statsLbl }) do
+			label.TextWrapped = false
+			label.TextTruncate = Enum.TextTruncate.AtEnd
+		end
+		logLbl.TextTruncate = Enum.TextTruncate.AtEnd
 
 		local collapsed = false
 		minBtn.MouseButton1Click:Connect(function()
 			collapsed = not collapsed
 			body.Visible = not collapsed
+			rail.Visible = not collapsed
 			frame.Size = collapsed and UDim2.new(0, 320, 0, 34) or UDim2.new(0, 320, 0, 236)
 			minBtn.Text = collapsed and "+" or "–"
 		end)
@@ -501,11 +544,10 @@ local function LoadVisitedServers()
 	return map
 end
 
-local function MarkServerVisited(jobId)
+local function MarkServerVisited(jobId, map)
 	if not jobId or jobId == "" then
 		return
 	end
-	local map = LoadVisitedServers()
 	map[jobId] = os.time()
 	if writefile then
 		EnsureDataFolder()
@@ -1445,47 +1487,35 @@ local function IsDroppedFruit(inst)
 	return inst.Name:sub(-6) == " Fruit" or inst.Name == "Fruit "
 end
 
-local function GetDroppedFruitsSorted()
+-- Only one fruit is used per pass. Re-evaluate distance after each move.
+local function NearestFruit(skipped)
 	local _, _, hrp = IsCharacterAlive()
 	local myPos = hrp and hrp.Position or Vector3.zero
-	local found = {}
-
+	local best, handle, distance = nil, nil, math.huge
 	for _, child in ipairs(workspace:GetChildren()) do
-		if IsDroppedFruit(child) then
-			local handle = child:FindFirstChild("Handle") or child:FindFirstChildWhichIsA("BasePart")
-			if handle then
-				table.insert(found, {
-					Instance = child,
-					Handle   = handle,
-					Dist     = (handle.Position - myPos).Magnitude,
-				})
+		if not skipped[child] and IsDroppedFruit(child) then
+			local part = child:FindFirstChild("Handle") or child:FindFirstChildWhichIsA("BasePart")
+			if part and part:IsA("BasePart") then
+				local d = (part.Position - myPos).Magnitude
+				if d < distance then best, handle, distance = child, part, d end
 			end
 		end
 	end
-
-	table.sort(found, function(a, b)
-		return a.Dist < b.Dist
-	end)
-	return found
+	return best, handle, distance
 end
 
 local function GetPhysicalFruitsInBag()
 	local results = {}
-	local seen = {}
 	local char = LocalPlayer.Character
 	local bp   = LocalPlayer:FindFirstChild("Backpack")
 
 	for _, container in ipairs({ bp or false, char }) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
-				if child:IsA("Tool") and not seen[child] then
-					local isFruit = child:FindFirstChild("EatRemote", true) ~= nil
-						or child:GetAttribute("OriginalName") ~= nil
-						or child.Name:sub(-6) == " Fruit"
-					if isFruit then
-						seen[child] = true
-						table.insert(results, child)
-					end
+				if child:IsA("Tool") and (child.Name:sub(-6) == " Fruit"
+					or child:GetAttribute("OriginalName") ~= nil
+					or child:FindFirstChild("EatRemote", true) ~= nil) then
+					table.insert(results, child)
 				end
 			end
 		end
@@ -1507,7 +1537,7 @@ local function FindLiveBagFruitByKey(name)
 	return nil
 end
 
-local function CollectAllFruits()
+local function CollectAllFruits(scanUntil)
 	local pickedAny = false
 	local skipped = {}
 	local maxAttempts = 10
@@ -1519,21 +1549,17 @@ local function CollectAllFruits()
 			return pickedAny
 		end
 
-		local fruits = GetDroppedFruitsSorted()
-		local target = nil
-		for _, entry in ipairs(fruits) do
-			if not skipped[entry.Instance] then
-				target = entry
-				break
-			end
+		local inst, handle, dist = NearestFruit(skipped)
+		if not inst and tick() < scanUntil then
+			-- Keep the streaming window for late spawns, but don't delay a visible fruit.
+			SetStatus("2/6 Chờ tải map", "Đợi trái xuất hiện trên bản đồ...", "info")
+			repeat task.wait(math.min(0.2, math.max(0, scanUntil - tick())))
+			until stopRequested or tick() >= scanUntil
+			if stopRequested then return pickedAny end
+			inst, handle, dist = NearestFruit(skipped)
 		end
-		if not target then
-			break
-		end
-
-		local inst   = target.Instance
-		local handle = target.Handle
-		AddLog("Thấy trái: " .. inst.Name .. " (" .. math.floor(target.Dist) .. "m)")
+		if not inst then break end
+		AddLog("Thấy trái: " .. inst.Name .. " (" .. math.floor(dist) .. "m)")
 
 		local ok, reason = MoveToCFrame(handle.CFrame, 6, 90, function()
 			return not (inst and inst.Parent and handle and handle.Parent)
@@ -1725,7 +1751,7 @@ local function ProcessBagFruits()
 				})
 			end
 		end
-		UpdateUIStats(#GetPhysicalFruitsInBag())
+		if UI.Body and UI.Body.Visible then UpdateUIStats(#GetPhysicalFruitsInBag()) end
 	end
 
 	return "OK", raidQueue
@@ -2623,6 +2649,19 @@ if not ok then warn("[FRH] Reload: " .. tostring(err)) end
 	return true
 end
 
+-- One filter for both discovery and final selection. Unknown counts are
+-- usable, but never trigger an early stop.
+local function ServerFit(id, info, visited, blocked, maxPlayers, now)
+	if id == "" or id == game.JobId or visited[id] or (blocked[id] or 0) > now then return nil end
+	local n = tonumber(info.Count or info.playing)
+	local cap = tonumber(info.Max or info.maxPlayers) or maxPlayers
+	if cap <= 0 or (n and (n < 0 or n >= cap)) then return nil end
+	if not n then return "unknown", -1 end
+	if n >= CONFIG.MinPlayers and n <= CONFIG.MaxPlayers then return "preferred", n end
+	return "fallback", n
+end
+
+local browserInFlight = 0
 local function FetchServerList(visited, blocked, maxPlayers)
 	local sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
 	local servers = {}
@@ -2632,56 +2671,54 @@ local function FetchServerList(visited, blocked, maxPlayers)
 		return nil, servers, diag
 	end
 
-	local waitDeadline = tick() + 12
-	local function batch(first, last)
-		local done = 0
-		for page = first, last do
-			task.delay((page - first + 1) / 40, function()
-				if stopRequested or tick() >= waitDeadline then return end
-				local ok, res = pcall(function()
-					return sb:InvokeServer(page)
-				end)
-				if stopRequested or tick() >= waitDeadline then return end
-				if ok then
-					diag.ok += 1
-					if type(res) == "table" then
-						for jobId, info in pairs(res) do
-							diag.raw += 1
-							servers[tostring(jobId)] = type(info) == "table" and info or {}
-						end
-					elseif diag.sampleType == nil then
-						diag.sampleType = type(res) .. ":" .. tostring(res):sub(1, 30)
-					end
-				else
-					diag.fail += 1
-					if diag.sampleErr == nil then
-						diag.sampleErr = tostring(res):sub(1, 45)
-					end
-				end
-				done += 1
-			end)
+	-- Stagger requests. Stop launching pages once there are usable results.
+	local started = tick()
+	local deadline = started + 3
+	local page, pending, ready, closed = 1, 0, 0, false
+	local nextAt = tick()
+	local function fetch(index)
+		local ok, res = pcall(function() return sb:InvokeServer(index) end)
+		pending -= 1
+		browserInFlight -= 1
+		if closed or stopRequested or tick() >= deadline then return end
+		if not ok then
+			diag.fail += 1
+			diag.sampleErr = diag.sampleErr or tostring(res):sub(1, 45)
+			return
 		end
-		while done < last - first + 1 and tick() < waitDeadline and not stopRequested do
-			task.wait(0.1)
+		diag.ok += 1
+		if type(res) ~= "table" then
+			diag.sampleType = diag.sampleType or type(res)
+			return
+		end
+		local now = started -- stable eligibility for duplicate IDs
+		for jobId, info in pairs(res) do
+			diag.raw += 1
+			local id = tostring(jobId)
+			if type(info) ~= "table" then continue end
+			local old = servers[id]
+			if old and ServerFit(id, old, visited, blocked, maxPlayers, now) == "preferred" then ready -= 1 end
+			servers[id] = info
+			if ServerFit(id, info, visited, blocked, maxPlayers, now) == "preferred" then ready += 1 end
 		end
 	end
-
-	if CONFIG.UseFruitFeed then
-		batch(1, 4)
-		local enough = false
-		for id, info in pairs(servers) do
-			local n = tonumber(info.Count or info.playing)
-			local cap = tonumber(info.Max or info.maxPlayers) or maxPlayers
-			if id ~= "" and id ~= game.JobId and not visited[id] and (blocked[id] or 0) <= tick()
-				and n and n >= CONFIG.MinPlayers and n <= CONFIG.MaxPlayers and n < cap then
-				enough = true
-				break
-			end
+	while not stopRequested and tick() < deadline do
+		if ready >= 3 or (ready > 0 and pending == 0) then break end
+		if page > 20 and pending == 0 then break end
+		if pending == 0 and browserInFlight >= 3 then break end
+		if ready == 0 and browserInFlight < 3 and page <= 20 and tick() >= nextAt then
+			pending += 1
+			browserInFlight += 1
+			nextAt = tick() + 0.1
+			task.spawn(fetch, page)
+			page += 1
 		end
-		if not enough and not stopRequested and tick() < waitDeadline then batch(5, 20) end
-	else
-		batch(1, 20)
+		if ready > 0 then deadline = math.min(deadline, tick() + 0.15) end
+		if ready >= 3 or (ready > 0 and pending == 0) then break end
+		task.wait(0.05)
 	end
+	closed = true
+	if pending > 0 and not next(servers) then diag.sampleErr = diag.sampleErr or "quá 3s" end
 
 	return sb, servers, diag
 end
@@ -2737,12 +2774,10 @@ local function FetchRobloxServerPage(sortOrder, cursor)
 	return decoded.data, (type(decoded.nextPageCursor) == "string" and decoded.nextPageCursor ~= "" and decoded.nextPageCursor or nil), nil
 end
 
-local function FetchRobloxPublicServers()
+local function FetchRobloxPublicServers(visited, blocked, maxPlayers)
 	local servers = {}
 	local targetCount = 0
 	local lastErr = nil
-	local minP = tonumber(CONFIG.MinPlayers) or 2
-	local maxP = tonumber(CONFIG.MaxPlayers) or 10
 
 	-- Quet ca Asc (it nguoi) va Desc (dong nguoi) de gom server trong khoang MinPlayers..MaxPlayers
 	-- thay vi chi lay trang 1 Desc (toan 11/12) hoac trang 1 Asc (toan 1/12)
@@ -2750,11 +2785,12 @@ local function FetchRobloxPublicServers()
 	for _, order in ipairs(orders) do
 		local cursor = nil
 		local maxPages = (order == "Asc") and 3 or 2
-		for _ = 1, maxPages do
+		for page = 1, maxPages do
 			if stopRequested then
 				break
 			end
 			local data, nextCursor, err = FetchRobloxServerPage(order, cursor)
+			if stopRequested then return servers, nil end
 			if err then
 				lastErr = err
 				if err == "HTTP 429" then
@@ -2769,19 +2805,15 @@ local function FetchRobloxPublicServers()
 						Count = playing,
 						Max   = tonumber(item.maxPlayers),
 					}
-					if playing and playing >= minP and playing <= maxP then
+					if ServerFit(item.id, servers[item.id], visited, blocked, maxPlayers, tick()) == "preferred" then
 						targetCount += 1
 					end
 				end
 			end
-			if targetCount >= 25 or not nextCursor then
-				break
-			end
+			if targetCount >= 3 then return servers, nil end
+			if not nextCursor or cursor == nextCursor or page == maxPages then break end
 			cursor = nextCursor
 			task.wait(0.25)
-		end
-		if targetCount >= 25 then
-			break
 		end
 	end
 
@@ -2868,22 +2900,14 @@ end
 local function BuildCandidates(servers, visited, maxPlayers, blocked)
 	local preferred = {}
 	local fallback = {}
-	local curJob = tostring(game.JobId)
-	local minP = tonumber(CONFIG.MinPlayers) or 2
-	local maxP = tonumber(CONFIG.MaxPlayers) or (maxPlayers - 1)
+	local now = tick()
 	for jobId, info in pairs(servers) do
-		local idStr = tostring(jobId)
-		if blocked[idStr] and blocked[idStr] > tick() then continue end
-		local count = (type(info) == "table" and tonumber(info.Count or info.playing)) or nil
-		local cap = (type(info) == "table" and tonumber(info.Max or info.maxPlayers)) or maxPlayers
-		local hasSlot = (count == nil) or (count < cap)
-		if idStr ~= curJob and idStr ~= "" and not visited[idStr] and hasSlot then
-			local entry = { JobId = idStr, Count = count or -1 }
-			if count == nil or (count >= minP and count <= maxP) then
-				table.insert(preferred, entry)
-			else
-				table.insert(fallback, entry)
-			end
+		if type(info) ~= "table" then continue end
+		local id = tostring(jobId)
+		local kind, count = ServerFit(id, info, visited, blocked, maxPlayers, now)
+		if kind then
+			local pool = kind == "fallback" and fallback or preferred
+			table.insert(pool, {JobId = id, Count = count})
 		end
 	end
 	if #preferred > 0 then
@@ -3012,13 +3036,14 @@ local function FruitCandidates(reports, visited, blocked, maxPlayers)
 end
 
 local function HopToNextServer()
-	MarkServerVisited(game.JobId)
 	local visited = LoadVisitedServers()
+	MarkServerVisited(game.JobId, visited)
 	local maxPlayers = Players.MaxPlayers or 12
 	local queued = false
 	local originalJob = game.JobId
 	local watch, blocked, failures = WatchHop(), {}, 0
 	local useDirect = false
+	local searchStarted = tick()
 	local reports = FetchFruitReports()
 
 	while not stopRequested do
@@ -3050,7 +3075,7 @@ local function HopToNextServer()
 			if #candidates == 0 then
 				local detail = diag.sampleErr or diag.sampleType or ("ok=" .. diag.ok .. ",raw=" .. diag.raw)
 				AddLog("SB trống (" .. tostring(detail) .. "), thử API Roblox")
-				local apiServers, apiErr = FetchRobloxPublicServers()
+				local apiServers, apiErr = FetchRobloxPublicServers(visited, blocked, maxPlayers)
 				if stopRequested then
 					return
 				end
@@ -3063,7 +3088,10 @@ local function HopToNextServer()
 					local reason = apiErr or ("API raw=0")
 					SetStatus("6/6 Đổi server", "Không lấy được server (" .. tostring(reason) .. ")", "warn")
 					AddLog("API Roblox trống: " .. tostring(reason))
-					task.wait(CONFIG.HopRetryDelay)
+					local pause = apiErr == "HTTP 429" and math.max(30, CONFIG.HopRetryDelay) or CONFIG.HopRetryDelay
+					local retryAt = tick() + pause
+					while not stopRequested and tick() < retryAt do task.wait(0.25) end
+					searchStarted = tick()
 					continue
 				end
 			end
@@ -3076,9 +3104,9 @@ local function HopToNextServer()
 				if c.Count > maxSeen then maxSeen = c.Count end
 			end
 		end
-		if maxSeen >= 0 then
-			AddLog(string.format("Tìm thấy %d server [%s] (%d-%d/%d)", #candidates, source, minSeen, maxSeen, maxPlayers))
-		end
+		local elapsed = tick() - searchStarted
+		local range = maxSeen >= 0 and string.format(" • %d–%d/%d", minSeen, maxSeen, maxPlayers) or ""
+		AddLog(string.format("%s • %d server%s • %.2fs", source, #candidates, range, elapsed))
 
 		if source == "AllFruits" then
 			AddLog("Ưu tiên tin mới nhất: " .. math.max(0, os.time() - reports[candidates[1].JobId].stamp) .. "s trước")
@@ -3116,8 +3144,7 @@ local function HopToNextServer()
 			end
 			if stopRequested then return end
 
-			visited[target.JobId] = os.time()
-			MarkServerVisited(target.JobId)
+			MarkServerVisited(target.JobId, visited)
 
 			local countTxt = target.Count >= 0 and (tostring(target.Count) .. "/" .. maxPlayers) or "?"
 			SetStatus("6/6 Đổi server", string.format("[%s] Nhảy tới %s (%s)...", source, target.JobId:sub(1, 8), countTxt), "info")
@@ -3168,7 +3195,7 @@ local function HopToNextServer()
 				SetStatus("TẠM DỪNG (Hop)", "Kiểm tra thông báo Roblox trước khi thử lại.", "warn")
 				return
 			end
-			-- Re-fetch rather than trusting stale occupancy data.
+			searchStarted = tick() -- Don't include the retry delay in the next search.
 			break
 		end
 	end
@@ -3179,10 +3206,11 @@ end
 -- ============================================================================
 math.randomseed(os.time())
 
+local teamReady = false
 task.spawn(function()
 	while not stopRequested do
-		UpdateUIStats(#GetPhysicalFruitsInBag())
-		if CONFIG.AutoBuso and IsMarine() then
+		if UI.Body and UI.Body.Visible then UpdateUIStats(#GetPhysicalFruitsInBag()) end
+		if teamReady and CONFIG.AutoBuso and IsMarine() then
 			EnsureBusoHaki(false)
 		end
 		task.wait(1)
@@ -3190,6 +3218,19 @@ task.spawn(function()
 end)
 
 local function Main()
+	local deadline = tick() + 30
+	repeat
+		local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+		CommF_ = remotes and remotes:FindFirstChild("CommF_")
+		if CommF_ then break end
+		task.wait(0.15)
+	until stopRequested or tick() >= deadline
+	if stopRequested then return end
+	if not CommF_ then
+		SetStatus("LỖI KHỞI ĐỘNG", "Không tải được dữ liệu game sau 30 giây.", "err")
+		AddLog("Hết thời gian chờ Remotes/CommF_")
+		return
+	end
 	local okJoin, errJoin = JoinTeam()
 	if stopRequested then
 		return
@@ -3201,10 +3242,13 @@ local function Main()
 		SendTelegram("⚠️ " .. detail)
 		return
 	end
+	local scanUntil = tick() + math.max(0, CONFIG.FruitScanWait)
 	if CONFIG.AutoBuso then
 		local busoOn = EnsureBusoHaki(true)
 		AddLog("Haki Vũ Trang (Buso): " .. (busoOn and "BẬT" or "chưa bật được (có thể chưa mua hoặc đang tải)"))
 	end
+	teamReady = true
+	if stopRequested then return end
 
 	if IsRaidTimerActive() then
 		inRaidActive = true
@@ -3219,19 +3263,11 @@ local function Main()
 			return
 		end
 		stats.raided += 1
+		scanUntil = tick() + math.max(0, CONFIG.FruitScanWait)
 	end
 
-	if World3 and CONFIG.UseSea3Portals then
-		CheckSea3PortalUnlock()
-	end
-
-	SetStatus("2/6 Chờ tải map", string.format("Chờ %.1fs để trái rơi hiện ra...", CONFIG.FruitScanWait), "info")
-	task.wait(CONFIG.FruitScanWait)
-	if stopRequested then
-		return
-	end
-
-	CollectAllFruits()
+	-- Sea 3 titles are already fetched lazily by GetActiveSea3Portals.
+	CollectAllFruits(scanUntil)
 	if stopRequested then
 		return
 	end
