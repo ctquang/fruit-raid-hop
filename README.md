@@ -79,6 +79,6 @@ Set qua `getgenv().FRUIT_CFG` như trên, khỏi sửa file:
 
 <div align="center">
 
-Làm bởi [ctquang](https://github.com/ctquang) · Hỗ trợ bởi ChatGPT, Gemini và Claude · Ảnh trái: [Blox Fruits Wiki](https://blox-fruits.fandom.com/wiki/Blox_Fruits_Wiki)
+Làm bởi [ctquang](https://github.com/ctquang) · Hỗ trợ bởi <img src="https://upload.wikimedia.org/wikipedia/commons/0/04/ChatGPT_logo.svg" width="16" height="16" alt="ChatGPT"> ChatGPT, <img src="https://cdn.simpleicons.org/googlegemini/8e75b2" width="16" height="16" alt="Gemini"> Gemini và <img src="https://cdn.simpleicons.org/claude/d97757" width="16" height="16" alt="Claude"> Claude
 
 </div>
