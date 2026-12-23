@@ -11,7 +11,7 @@
 -- ============================================================================
 -- 1. CAI DAT (CHI CAN CHINH TRONG KHU NAY)
 -- ============================================================================
-local SCRIPT_VERSION = "PC1.14"
+local SCRIPT_VERSION = "PC1.16"
 local CONFIG = {
 	TelegramBotToken = "DIEN_BOT_TOKEN_VAO_DAY", -- Vi du: "123456789:AAH..."
 	TelegramChatID   = "DIEN_CHAT_ID_VAO_DAY",   -- Vi du: "987654321"
@@ -1022,7 +1022,7 @@ local function WarpAllowed()
 		return false
 	end
 	local active, known = IsRaidTimerActive()
-	return not (known and active)
+	return known and not active
 end
 
 local function WarpKey(name)
@@ -1051,13 +1051,13 @@ local function IsPortalCSkillReady(gui, toolName)
 	if not slot then return true, nil end
 	local title = slot:FindFirstChild("Title")
 	if title and title:IsA("TextLabel") and title.TextColor3 ~= Color3.new(1, 1, 1) then
-		return false, slot
+		return false, slot, "ô C chưa sẵn sàng"
 	end
 	local cd = slot:FindFirstChild("Cooldown")
 	if cd and cd:IsA("GuiObject") then
 		local zeroSize = (cd.Size == UDim2.new(0, 0, 1, -1) or cd.Size == UDim2.new(1, 0, 1, -1))
 		if not zeroSize and cd.Visible and cd.AbsoluteSize.X > 1 then
-			return false, slot
+			return false, slot, "chiêu C đang hồi"
 		end
 	end
 	return true, slot
@@ -1079,6 +1079,54 @@ local function FindGatewayButton(gateway, destKey)
 	return nil
 end
 
+-- Read mastery from the fruit tool, not the skill label (the unlock requirement).
+local PORTAL_C_MASTERY = 200
+local function PortalLevel(raw)
+	if type(raw) ~= "number" and type(raw) ~= "string" then return nil end
+	local n = tonumber(raw)
+	if n and n > 0 and n < math.huge and n % 1 == 0 then return n end
+end
+
+local function AwaitPortalTool(char, hum, limit, abortFn)
+	local function findTool(container)
+		if not container then return nil end
+		for _, name in ipairs({"Portal-Portal", "Portal"}) do
+			local obj = container:FindFirstChild(name)
+			if obj and obj:IsA("Tool") then return obj end
+		end
+	end
+	-- Tool and Level can replicate in different frames after a hop.
+	local untilTime = math.min(limit, tick() + 1.2)
+	while WarpAllowed() and tick() < limit and LocalPlayer.Character == char
+		and hum.Health > 0 and not (abortFn and abortFn()) do
+		local bp = LocalPlayer:FindFirstChild("Backpack")
+		local tool = findTool(char) or findTool(bp)
+		local level = tool and tool:FindFirstChild("Level")
+		local value = level and level:IsA("ValueBase") and PortalLevel(level.Value) or nil
+		local attr = tool and PortalLevel(tool:GetAttribute("Level")) or nil
+		local mastery = value or attr
+		local conflict = value and attr and (value >= PORTAL_C_MASTERY) ~= (attr >= PORTAL_C_MASTERY)
+		if mastery and mastery >= PORTAL_C_MASTERY and not conflict then
+			return tool, bp
+		end
+		local remaining = untilTime - tick()
+		if remaining <= 0 then
+			if not tool then
+				AddLog("Portal C: chưa tìm thấy công cụ Portal")
+			elseif conflict then
+				AddLog(string.format("Portal C: mastery chưa đồng bộ (Level %d, thuộc tính %d)", value, attr))
+			elseif not mastery then
+				AddLog("Portal C: chưa đọc được mastery, bay thường")
+			else
+				AddLog(string.format("Portal C: mastery đọc được %d/%d", mastery, PORTAL_C_MASTERY))
+			end
+			break
+		end
+		task.wait(math.min(0.1, remaining))
+	end
+	return nil
+end
+
 local function TryPortalC(target, abortFn, deadline)
 	if not WarpAllowed() or tick() < portalReadyAt then return end
 	local alive, char, hrp, hum = IsCharacterAlive()
@@ -1090,54 +1138,47 @@ local function TryPortalC(target, abortFn, deadline)
 	local bestKey, bestPos = PickBestGatewayDest(hrp.Position, target)
 	if not bestKey then return end
 
-	local bp = LocalPlayer:FindFirstChild("Backpack")
-	local function findTool(container)
-		if not container then return nil end
-		for _, name in ipairs({"Portal-Portal", "Portal"}) do
-			local obj = container:FindFirstChild(name)
-			if obj and obj:IsA("Tool") and obj:FindFirstChild("Level") then return obj end
-		end
-	end
-	local tool = findTool(char) or findTool(bp)
-	if not tool then AddLog("Portal C: chưa tìm thấy công cụ Portal-Portal") return end
-	local level = tool:FindFirstChild("Level")
-	if not level or (tonumber(level.Value) or 0) < 200 then AddLog("Portal C: cần mastery 200") return end
+	local limit = math.min(deadline, tick() + math.clamp(CONFIG.PortalTimeout, 1, 12))
+	local tool, bp = AwaitPortalTool(char, hum, limit, abortFn)
+	if not tool then return end
 
 	local gui = LocalPlayer:FindFirstChild("PlayerGui")
 	local main = gui and gui:FindFirstChild("Main")
-	local gateway = main and main:FindFirstChild("Gateway")
-	if not gateway then AddLog("Portal C: không thấy Main.Gateway, bay thường") return end
-
-	local touch
-	local function mouse() return game:GetService("VirtualInputManager") end
+	if not main then return end
+	local gateway = main:FindFirstChild("Gateway")
+	if gateway and gateway.Visible then return end -- Don't close or reuse a user's menu.
 	local user = game:GetService("UserInputService")
-	local start = hrp.Position
-	local limit = math.min(deadline, tick() + math.clamp(CONFIG.PortalTimeout, 1, 12))
 	local function safe()
 		return WarpAllowed() and tick() < limit and hum.Health > 0
 			and LocalPlayer.Character == char and not (abortFn and abortFn())
-			and not user:GetFocusedTextBox()
+			and not user:GetFocusedTextBox() and not GuiService.MenuIsOpen
 	end
 	if not safe() then return end
-	if user.TouchEnabled then
-		pcall(function() touch = user:CreateVirtualInput() end)
+	local available, input = pcall(function() return user:CreateVirtualInput() end)
+	if not available or not input then
+		AddLog("Portal C: không có VirtualInput, bay thường")
+		return
 	end
-	local function press(button, touchOnly)
+	local touch = user.TouchEnabled and not user.KeyboardEnabled
+	local function press(button)
+		if not button.Visible or button.AbsoluteSize.X < 1 or button.AbsoluteSize.Y < 1 then return false end
 		local p = button.AbsolutePosition + button.AbsoluteSize * 0.5
-		local top = gui:GetGuiObjectsAtPosition(p.X, p.Y)[1]
-		if not top or (top ~= button and not top:IsDescendantOf(button)) or not safe() then return false end
-		local inset = GuiService:GetGuiInset()
+		-- Decorative HUD frames may be layered above a clickable destination.
+		local hit = false
+		for _, obj in ipairs(gui:GetGuiObjectsAtPosition(p.X, p.Y)) do
+			if obj == button or obj:IsDescendantOf(button) then hit = true break end
+			if obj.Active or obj:IsA("GuiButton") or obj:IsA("TextBox") then break end
+		end
+		if not hit or not safe() then return false end
+		local pos = input.ScreenInsets == Enum.ScreenInsets.None and p + GuiService:GetGuiInset() or p
 		if touch then
-			local pos = touch.ScreenInsets == Enum.ScreenInsets.None and p + inset or p
-			touch:SendTouch(1, Enum.UserInputState.Begin, pos)
+			input:SendTouch(1, Enum.UserInputState.Begin, pos)
 			task.wait(0.07)
-			touch:SendTouch(1, safe() and Enum.UserInputState.End or Enum.UserInputState.Cancel, pos)
-		elseif not touchOnly then
-			local pos, input = p + inset, mouse()
-			input:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0)
-			input:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0)
+			input:SendTouch(1, safe() and Enum.UserInputState.End or Enum.UserInputState.Cancel, pos)
 		else
-			return false
+			input:SendMouseButton(pos, Enum.UserInputType.MouseButton1, true, 0)
+			task.wait(0.05)
+			input:SendMouseButton(pos, Enum.UserInputType.MouseButton1, false, 0)
 		end
 		return true
 	end
@@ -1146,69 +1187,96 @@ local function TryPortalC(target, abortFn, deadline)
 	local function cast()
 		StopTween(false)
 		if tool.Parent ~= char then hum:EquipTool(tool) end
-		task.wait(0.18)
-		if not safe() or tool.Parent ~= char or not tool.Enabled then return end
-		local ready, slot = IsPortalCSkillReady(gui, tool.Name)
-		if not ready then AddLog("Portal C: chiêu C chưa sẵn sàng") return end
-
-		portalReadyAt = tick() + 12
-		local tapped = touch and slot and slot:IsA("GuiObject") and slot.Visible and press(slot, true)
-		if not tapped then
+		local equipLimit = math.min(limit, tick() + 0.8)
+		local ready, slot, reason
+		repeat
+			task.wait(0.06)
 			if not safe() then return end
-			local input = mouse()
-			input:SendKeyEvent(true, Enum.KeyCode.C, false, game)
+			ready, slot, reason = IsPortalCSkillReady(gui, tool.Name)
+		until (tool.Parent == char and slot and ready and tool.Enabled) or tick() >= equipLimit
+		if tool.Parent ~= char or not slot then AddLog("Portal C: chưa tải ô C") return end
+		if not ready then AddLog("Portal C: " .. reason) return end
+		if not tool.Enabled then AddLog("Portal C: công cụ chưa sẵn sàng") return end
+		if gateway and gateway.Visible then return end
+		if touch then
+			if not press(slot) then AddLog("Portal C: ô C bị che, bay thường") return end
+		elseif user.KeyboardEnabled then
+			input:SendKey(true, Enum.KeyCode.C, false)
 			task.wait(0.07)
-			input:SendKeyEvent(false, Enum.KeyCode.C, false, game)
-		end
-
-		local openDeadline = math.min(limit, tick() + 3)
-		while safe() and not gateway.Visible and tick() < openDeadline do
-			task.wait(0.1)
-		end
-		if not gateway.Visible then
-			AddLog("Portal C: Gateway chưa mở sau khi bấm C, bay thường")
+			input:SendKey(false, Enum.KeyCode.C, false)
+		else
+			AddLog("Portal C: không có bàn phím hoặc cảm ứng")
 			return
 		end
+		portalReadyAt = tick() + 12
 
-		local btn = FindGatewayButton(gateway, bestKey)
-		if not btn then
-			AddLog("Portal C: không thấy nút '" .. bestKey .. "' trong Gateway, bay thường")
-			return
-		end
-
+		-- Gateway and its buttons can arrive on different frames.
+		local openLimit = math.min(limit, tick() + 3)
 		local clicked = false
-		if type(getconnections) == "function" and btn.MouseButton1Click then
-			local okConns, conns = pcall(getconnections, btn.MouseButton1Click)
-			if okConns and type(conns) == "table" then
-				for _, conn in pairs(conns) do
-					if type(conn.Function) == "function" then
-						if pcall(conn.Function) then
-							clicked = true
-						end
-					end
-				end
+		while safe() and tick() < openLimit and tool.Parent == char do
+			gateway = main:FindFirstChild("Gateway")
+			if gateway and gateway.Visible then
+				local button = FindGatewayButton(gateway, bestKey)
+				if button and press(button) then clicked = true break end
 			end
+			task.wait(0.08)
 		end
 		if not clicked then
-			clicked = press(btn, false)
-		end
-		if not clicked then
-			AddLog("Portal C: không bấm được nút '" .. bestKey .. "', bay thường")
+			if not WarpAllowed() then return end
+			if not gateway or not gateway.Visible then
+				AddLog("Portal C: Gateway chưa mở, bay thường")
+			else
+				AddLog("Portal C: chưa thấy hoặc bị che nút '" .. bestKey .. "'")
+			end
 			return
 		end
-
 		AddLog("Portal C: chọn Gateway '" .. bestKey .. "', chờ dịch chuyển...")
+		-- An open two-way gate can return a stationary character after ~1.5 s.
+		-- Walk a short grounded path only; never overwrite position or player input.
+		local function stepClear()
+			if hum.MoveDirection.Magnitude > 0.05 or hum.Sit or hum.WalkSpeed <= 0 then return end
+			local origin = hrp.Position
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = {char}
+			params.RespectCanCollide = true
+			local function path(dir)
+				local flat = Vector3.new(dir.X, 0, dir.Z)
+				if flat.Magnitude < 0.5 then return nil end
+				local delta = flat.Unit * 20
+				if workspace:Raycast(origin, delta, params) then return nil end
+				for i = 1, 4 do
+					local floor = workspace:Raycast(origin + delta * (i / 4), Vector3.new(0, -7, 0), params)
+					if not floor or floor.Normal.Y < 0.75 or floor.Material == Enum.Material.Water then return nil end
+				end
+				return origin + delta
+			end
+			local facing = hrp.CFrame.LookVector
+			local outward = origin - bestPos
+			local side = Vector3.new(-outward.Z, 0, outward.X)
+			local point = path(outward) or path(side) or path(-side) or path(facing)
+			if point and safe() then hum:MoveTo(point) end
+		end
+		local nearSince, stepped
 		while safe() do
-			task.wait(0.15)
+			task.wait(0.1)
 			if not safe() then break end
-			local curPos = hrp.Position
-			if (curPos - bestPos).Magnitude < 500 or ((curPos - start).Magnitude > 300 and (target - curPos).Magnitude + 100 < (target - start).Magnitude) then
-				AddLog("Portal C: đã tới gần '" .. bestKey .. "'")
-				return
+			if (hrp.Position - bestPos).Magnitude < 500 then
+				nearSince = nearSince or tick()
+				if not stepped and tick() - nearSince >= 0.2 then
+					stepped = true
+					stepClear()
+				end
+				if tick() - nearSince >= 2 then
+					AddLog("Portal C: đã tới gần '" .. bestKey .. "'")
+					return
+				end
+			else
+				nearSince = nil
 			end
 		end
 		if WarpAllowed() then
-			AddLog("Portal C: đã bấm '" .. bestKey .. "' nhưng chưa tới nơi, bay thường")
+			AddLog("Portal C: chưa xác nhận tới '" .. bestKey .. "', bay thường")
 		end
 	end
 
