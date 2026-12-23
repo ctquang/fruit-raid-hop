@@ -33,7 +33,7 @@ getgenv().FRUIT_CFG = {
 
 | File | Bản | Làm gì | Hợp với |
 |---|---|---|---|
-| `fruit_raid_hop.lua` | **PC1.16** | Săn trái, cất rương, tự đi Raid, báo Telegram | PC, treo lâu |
+| `fruit_raid_hop.lua` | **PC1.18** | Săn trái, cất rương, tự đi Raid, báo Telegram | PC, treo lâu |
 | `fruit_hop.lua` | **FH1.0** | Chỉ săn trái, cất rương, đổi server | Cloud phone, máy yếu |
 
 ## Nó chạy kiểu gì
@@ -61,11 +61,11 @@ Set qua `getgenv().FRUIT_CFG` như trên, khỏi sửa file:
 **Changelog:** · mới nhất 23/12/2026
 
 ```
++ PC1.18 — Giữ vị trí khi vào Raid, giữ danh sách server qua các lần hop
 + PC1.16 — Portal C ổn định hơn (mastery, input, điểm đến)
 + PC1.14 — Khởi động, chọn server nhanh hơn, UI nhẹ hơn
 + PC1.13 — RemoteRaid: mua chip + bấm Raid từ xa
 + PC1.12 — Portal C theo đúng bảng đảo Gateway
-+ PC1.11 — Tự bật Buso, FastAttack, Kill Aura trong Raid
 ```
 
 ## Lưu ý nhỏ
