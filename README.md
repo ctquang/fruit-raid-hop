@@ -2,11 +2,7 @@
 
 <img src="assets/banner.svg" alt="Fruit Raid Hop" width="100%">
 
-<img src="assets/tagline.svg" alt="Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid." width="760">
-
-<a href="https://github.com/ctquang/fruit-raid-hop/blob/main/fruit_raid_hop.lua"><img src="assets/btn-pc.svg" alt="Bản PC đầy đủ" width="230"></a>
-<a href="https://github.com/ctquang/fruit-raid-hop/blob/main/fruit_hop.lua"><img src="assets/btn-fh.svg" alt="Bản FH nhẹ" width="230"></a>
-<a href="https://github.com/ctquang/fruit-raid-hop/releases/latest"><img src="assets/btn-release.svg" alt="Release mới nhất" width="230"></a>
+**Săn trái, cất rương, đổi server. Trái ngon thì giữ, trái thường thì đi Raid.**
 
 </div>
 
